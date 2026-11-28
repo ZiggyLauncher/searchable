@@ -248,8 +248,8 @@ thread_local! {
     static FS_WINS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     /// Hosts whose invalid certificate the user chose to accept (this session only).
     static CERT_ALLOW: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// Certificate errors just refused, by host (the load then ends as "cancelled").
-    static CERT_FAILED: RefCell<HashMap<String, i32>> = RefCell::new(HashMap::new());
+    /// A menu or the Glance is open, so Esc in a page is Searchable's (to close it).
+    static ESC_WANTED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn install(app: App) {
@@ -446,7 +446,7 @@ fn accel_handler(id: u64, from_ui: bool) -> ICoreWebView2AcceleratorKeyPressedEv
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-            let fs_any = FS_WINS.with(|f| !f.borrow().is_empty());
+            let fs_any = FS_WINS.with(|f| !f.borrow().is_empty()) || ESC_WANTED.with(|e| e.get());
             let cmd = if from_ui { accel_cmd(id, vk, ctrl, shift, alt, true) } else if vk == 0x1B && fs_any && !ctrl && !alt {
                 Some(Cmd::Escape)
             } else {
@@ -553,6 +553,8 @@ struct Popup {
     tip_side: u8,
     /// Last content size (CSS px), to re-place the popup when the window moves.
     size: (f64, f64),
+    /// Outside clicks are being watched for what is shown (set once per shown content).
+    watched: bool,
 }
 
 struct ExtPopup {
@@ -647,7 +649,7 @@ pub struct App {
     /// Tabs that only existed to start a download: hidden, kept alive until it finishes (closing
     /// the page would cancel it).
     dl_hosts: Vec<(u64, Tab)>,
-    find_hooked: HashSet<u64>,
+    find_hooked: HashMap<u64, ICoreWebView2Find>,
     glance: Option<Glance>,
     glance_anim: Option<(Instant, GlanceAnim)>,
     /// Mouse buttons held at the last outside-click check (see check_outside_click).
@@ -775,7 +777,7 @@ impl App {
             dl_started: HashMap::new(),
             dl_pushed: Instant::now(),
             dl_hosts: Vec::new(),
-            find_hooked: HashSet::new(),
+            find_hooked: HashMap::new(),
             glance: None,
             glance_anim: None,
             mouse_down: false,
@@ -888,7 +890,7 @@ impl App {
                 if let Some(wi) = self.wi_hwnd(h) {
                     let w = &self.windows[wi];
                     let ours = other == w.popup.hwnd || w.ext_popup.as_ref().map(|p| p.hwnd == other).unwrap_or(false);
-                    if !active && !ours {
+                    if !active && !ours && !matches!(w.popup.kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) {
                         self.hide_popup(wi);
                     }
                     // Keep the most recently used window last so new tabs go there.
@@ -905,9 +907,6 @@ impl App {
             }
             Ev::CloseWindow(h) => {
                 if let Some(wi) = self.wi_hwnd(h) {
-                    if self.glance.as_ref().map(|g| g.win == self.windows[wi].id).unwrap_or(false) {
-                        self.close_glance_now();
-                    }
                     self.close_window(wi);
                 }
             }
@@ -1154,7 +1153,9 @@ impl App {
             Ev::TabFocus(tab) => {
                 if let Some((wi, _)) = self.find(0, tab) {
                     self.windows[wi].focus_ui = false;
-                    self.hide_popup(wi);
+                    if !matches!(self.windows[wi].popup.kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) {
+                        self.hide_popup(wi);
+                    }
                 }
             }
             Ev::UiFocus(win) => {
@@ -1433,7 +1434,7 @@ impl App {
             ui: None,
             ui_ready: false,
             ui_creating: false,
-            popup: Popup { active: false, hwnd: popup_hwnd, view: None, ready: false, kind: PopupKind::None, visible: false, anchor: (0, 0), align_right: false, tip_side: 0, size: (0.0, 0.0) },
+            popup: Popup { active: false, hwnd: popup_hwnd, view: None, ready: false, kind: PopupKind::None, visible: false, anchor: (0, 0), align_right: false, tip_side: 0, size: (0.0, 0.0), watched: false },
             ext_popup: None,
             ext_anchor: (0, 0),
             tabs: Vec::new(),
@@ -1511,6 +1512,9 @@ impl App {
     }
 
     fn close_window(&mut self, wi: usize) {
+        if self.glance.as_ref().map(|g| g.win == self.windows[wi].id).unwrap_or(false) {
+            self.close_glance_now();
+        }
         if self.windows.len() == 1 && !self.quitting {
             self.quitting = true;
             store::save_session(&self.session());
@@ -1959,8 +1963,8 @@ impl App {
         // Like other browsers: the panel opens to show the new download.
         if let Some(wi) = self.wi(win) {
             let fg = unsafe { GetForegroundWindow() } == self.windows[wi].hwnd;
-            if fg && self.windows[wi].popup.kind == PopupKind::None {
-                self.ui_post(wi, &json!({"t": "openDownloads"}));
+            if fg && matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip | PopupKind::Downloads) {
+                self.ui_post(wi, &json!({"t": "openDownloads", "open": true}));
             } else {
                 self.push_downloads();
             }
@@ -2403,7 +2407,7 @@ impl App {
                 i += 1;
             }
         }
-        if !matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip) {
+        if !matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip) || !self.windows[wi].popup.ready || self.windows[wi].popup.view.is_none() {
             return;
         }
         let active = self.windows[wi].active;
@@ -2486,11 +2490,7 @@ impl App {
                 if let Some(p) = self.windows[wi].pending.take() {
                     p.resolve(false, &json!({"save": false}));
                 }
-                // Further requests are shown once this popup is free again.
-                if self.windows[wi].pending_queue.iter().any(|p| p.tab() == self.windows[wi].active) {
-                    let id = self.windows[wi].id;
-                    defer(move || dispatch(Ev::Command(id, Cmd::NextPending)));
-                }
+                // Further requests are shown once the popup is free again (see hide_popup).
             }
             PopupKind::Find => {
                 let tab = self.windows[wi].find_tab;
@@ -2608,14 +2608,19 @@ impl App {
         }
         let tab = self.windows[wi].active;
         // Find events are hooked once per page view.
-        if !self.find_hooked.contains(&tab) {
-            if let Some(f) = self.find_of(tab) {
+        let current = self.find_of(tab);
+        let hooked = match (&current, self.find_hooked.get(&tab)) {
+            (Some(c), Some(h)) => c.as_raw() == h.as_raw(),
+            _ => false,
+        };
+        if !hooked {
+            if let Some(f) = current {
                 unsafe {
                     let mut tok = 0i64;
                     let _ = f.add_MatchCountChanged(&FindMatchCountChangedEventHandler::create(Box::new(move |_, _| { dispatch(Ev::FindCount(tab)); Ok(()) })), &mut tok);
                     let _ = f.add_ActiveMatchIndexChanged(&FindActiveMatchIndexChangedEventHandler::create(Box::new(move |_, _| { dispatch(Ev::FindCount(tab)); Ok(()) })), &mut tok);
                 }
-                self.find_hooked.insert(tab);
+                self.find_hooked.insert(tab, f);
             }
         }
         // A selection on the page becomes the search text.
@@ -2715,6 +2720,7 @@ impl App {
         tab.opener = Some(self.windows[wi].tabs[ti].id);
         let win_id = self.windows[wi].id;
         self.glance = Some(Glance { win: win_id, hwnd, dim, tab, private });
+        self.update_esc();
         self.glance_anim_start(GlanceAnim::Open);
         let _ = wv::create_controller(&env, hwnd, &profile, private, move |c| dispatch(Ev::GlanceCreated(id, c)));
     }
@@ -2856,6 +2862,7 @@ impl App {
     /// The Glance becomes a normal tab right after the page it came from, already loaded.
     fn promote_glance(&mut self) {
         let Some(mut g) = self.glance.take() else { return };
+        self.update_esc();
         let Some(wi) = self.wi(g.win) else {
             self.glance = Some(g);
             self.close_glance_now();
@@ -2898,6 +2905,7 @@ impl App {
             }
         }
         let Some(g) = self.glance.take() else { return };
+        self.update_esc();
         unsafe {
             if let Some(v) = &g.tab.view {
                 let _ = v.ctrl.Close();
@@ -3240,7 +3248,9 @@ impl App {
                 self.show_popup(wi, PopupKind::Menu, json!({"items": items, "width": 220}), anchor, false);
             }
             "downloads" => {
-                if self.windows[wi].popup.kind == PopupKind::Downloads {
+                if self.windows[wi].popup.kind == PopupKind::Downloads && v["open"] == true {
+                    self.push_downloads();
+                } else if self.windows[wi].popup.kind == PopupKind::Downloads {
                     self.hide_popup(wi);
                 } else {
                     let anchor = self.ui_to_screen(wi, v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0));
@@ -3423,6 +3433,7 @@ impl App {
         }
         if kind != self.windows[wi].popup.kind {
             self.popup_closing(wi);
+            self.windows[wi].popup.watched = false;
         }
         let dark = is_dark();
         let scale = win::dpi_scale(self.windows[wi].hwnd);
@@ -3504,13 +3515,15 @@ impl App {
             p.active = activate;
         }
         p.visible = true;
-        if matches!(p.kind, PopupKind::Menu | PopupKind::Context | PopupKind::Downloads | PopupKind::TabMenu(_) | PopupKind::Accounts) {
+        let first = !std::mem::replace(&mut p.watched, true);
+        if first && matches!(p.kind, PopupKind::Menu | PopupKind::Context | PopupKind::Downloads | PopupKind::TabMenu(_) | PopupKind::Accounts) {
             // These menus never take focus, so clicks elsewhere are watched for to close them.
             self.mouse_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 };
             unsafe {
                 SetTimer(Some(self.msg_hwnd), win::TIMER_POPUP, 30, None);
             }
         }
+        self.update_esc();
     }
 
     fn hide_popup(&mut self, wi: usize) {
@@ -3546,6 +3559,21 @@ impl App {
             }
             self.restore_focus(wi);
         }
+        self.windows[wi].popup.watched = false;
+        self.update_esc();
+        let active = self.windows[wi].active;
+        if self.windows[wi].pending.is_none() && self.windows[wi].pending_queue.iter().any(|p| p.tab() == active) {
+            let id = self.windows[wi].id;
+            defer(move || dispatch(Ev::Command(id, Cmd::NextPending)));
+        }
+    }
+
+    /// Esc in a page goes to Searchable while one of its menus or the Glance is open.
+    fn update_esc(&self) {
+        let menu = self.windows.iter().any(|w| {
+            w.popup.visible && matches!(w.popup.kind, PopupKind::Menu | PopupKind::Context | PopupKind::Downloads | PopupKind::TabMenu(_) | PopupKind::Accounts)
+        });
+        ESC_WANTED.with(|e| e.set(menu || self.glance.is_some()));
     }
 
     fn on_popup_msg(&mut self, wi: usize, v: Value) {
@@ -3557,6 +3585,7 @@ impl App {
                 if !self.windows[wi].popup.ready {
                     log("popup ready");
                     self.windows[wi].popup.ready = true;
+                    self.next_pending(wi);
                 }
             }
             "size" => {
@@ -3571,9 +3600,9 @@ impl App {
                 if let Some(p) = self.windows[wi].pending.take() {
                     p.resolve(accept, &values);
                 }
+                // The next waiting request (if any) is shown by hide_popup.
                 self.hide_popup(wi);
                 self.focus_content(wi);
-                self.next_pending(wi);
             }
             "findText" => {
                 let text = v["text"].as_str().unwrap_or("").to_string();
@@ -4845,7 +4874,9 @@ impl App {
             if v["hint"].as_str() == Some("bg") {
                 self.windows[wi].tabs[ti].bg_hint = Some(Instant::now());
             }
-            if v["errorPage"].is_string() && (source.starts_with("chrome-error:") || source.starts_with("about:") || source.is_empty() || source == self.windows[wi].tabs[ti].url) {
+            // Only from Searchable's error page (an engine error document, or the page shown in its
+            // place): a real website must not be able to accept certificates for itself.
+            if v["errorPage"].is_string() && (source.starts_with("chrome-error:") || source.starts_with("about:") || source.starts_with("data:")) {
                 let url = self.windows[wi].tabs[ti].url.clone();
                 match v["errorPage"].as_str() {
                     Some("retry") => {}
@@ -6501,7 +6532,7 @@ impl App {
 fn error_page_script(st: COREWEBVIEW2_WEB_ERROR_STATUS, url: &str) -> Option<String> {
     let html = error_page_html(st, url)?;
     Some(format!(
-        "(()=>{{if(!/^(chrome-error:|about:)/.test(location.href))return;document.open();document.write({});document.close();}})()",
+        "(()=>{{if(!(location.protocol==='chrome-error:'||(location.href==='about:blank'&&!(document.body&&document.body.children.length))))return;document.open();document.write({});document.close();}})()",
         serde_json::to_string(&html).unwrap_or_default()
     ))
 }
@@ -6844,6 +6875,9 @@ fn setup_tab_webview(
         // document, so history and Reload behave as usual).
         let _ = s.SetIsBuiltInErrorPageEnabled(false);
         let top4 = tab.top_url.clone();
+        // Certificate error of this tab's current top-level load (0: none).
+        let cert_err: Rc<Cell<i32>> = Rc::new(Cell::new(0));
+        let cert_err2 = cert_err.clone();
         webview.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                 let ok = args.as_ref().map(|a| get_bool(|b| a.IsSuccess(b))).unwrap_or(false);
@@ -6853,13 +6887,20 @@ fn setup_tab_webview(
                         let _ = a.WebErrorStatus(&mut st);
                         let src = wv::source(s);
                         let attempted = top4.borrow().clone();
-                        if let Some(cert) = CERT_FAILED.with(|c| c.borrow_mut().remove(&host_of(&attempted))) {
+                        // The server answered (e.g. its own 404 page, or a page that stopped itself):
+                        // that is the page to show.
+                        let mut http = 0i32;
+                        if let Ok(a2) = a.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                            let _ = a2.HttpStatusCode(&mut http);
+                        }
+                        let cert = cert_err2.replace(0);
+                        if cert != 0 {
                             // Refused certificate: nothing was loaded, so the page is shown as a
                             // document of its own (the address bar keeps the site's address).
                             if let Some(html) = error_page_html(COREWEBVIEW2_WEB_ERROR_STATUS(cert), &attempted) {
                                 let _ = s.NavigateToString(&HSTRING::from(html));
                             }
-                        } else if strip_fragment(&src) == strip_fragment(&attempted) {
+                        } else if http == 0 && strip_fragment(&src) == strip_fragment(&attempted) {
                             // Only a load that left the engine's (empty) error document in place;
                             // a link that became a download also "fails" but keeps the old page.
                             if let Some(js) = error_page_script(st, &src) {
@@ -6873,18 +6914,21 @@ fn setup_tab_webview(
             })),
             &mut tok,
         )?;
+        let top5 = tab.top_url.clone();
         if let Ok(w14) = webview.cast::<ICoreWebView2_14>() {
             // Certificate errors fail (showing the error page) unless the user chose to continue.
             let _ = w14.add_ServerCertificateErrorDetected(
                 &ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
                     if let Some(a) = args {
-                        let host = host_of(&get_str(|p| a.RequestUri(p)));
+                        let uri = get_str(|p| a.RequestUri(p));
+                        let host = host_of(&uri);
                         let allowed = CERT_ALLOW.with(|c| c.borrow().contains(&host));
-                        if !allowed {
+                        // Only the page's own address gets the error page (not its images etc.).
+                        if !allowed && strip_fragment(&uri) == *top5.borrow() {
                             let mut st = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                             let _ = a.ErrorStatus(&mut st);
                             let st = if st.0 == 0 { COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID } else { st };
-                            CERT_FAILED.with(|c| c.borrow_mut().insert(host.clone(), st.0));
+                            cert_err.set(st.0);
                         }
                         let _ = a.SetAction(if allowed {
                             COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW

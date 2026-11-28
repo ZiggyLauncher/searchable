@@ -25,21 +25,24 @@ pub const TABS_SHIM: &str = r#"(()=>{try{if(globalThis.__sbTabsShim)return;globa
 const C=globalThis.chrome,T=C&&C.tabs;if(!T||!T.query||!C.runtime)return;const orig=T.query.bind(T);
 let popupUrl=null;try{const mf=C.runtime.getManifest(),pp=(mf.action||mf.browser_action||{}).default_popup;if(pp)popupUrl=C.runtime.getURL(pp).split(/[?#]/)[0];}catch(_){}
 const base=u=>String(u||'').split(/[?#]/)[0];
-const own=t=>!t.url||base(t.url)===popupUrl||(location.protocol==='chrome-extension:'&&base(t.url)===base(location.href)&&typeof document!=='undefined');
-const isPage=typeof document!=='undefined';
+const isPage=typeof document!=='undefined';let selfId=null;
+const own=t=>(selfId!==null&&t.id===selfId)||(!!t.url&&base(t.url)===popupUrl);
 async function real(){let hint=globalThis.__sbActiveHint;
 if(!hint&&!isPage){try{hint=await C.runtime.sendMessage({__sbActiveTab:1});}catch(_){}}
-const all=(await orig({})).filter(t=>!own(t));
+const raw=await orig({});if(!raw.some(t=>t.url))return null;const all=raw.filter(t=>!own(t));
 if(hint&&hint.url){const m=all.filter(t=>t.url===hint.url);if(m.length)return m.sort((a,b)=>(b.lastAccessed||0)-(a.lastAccessed||0))[0];
-const n=all.filter(t=>hint.title&&t.title===hint.title);return n[0]||null;}
+const n=all.filter(t=>hint.title&&t.title===hint.title);return n[0]||'none';}
 return all.sort((a,b)=>(b.lastAccessed||0)-(a.lastAccessed||0))[0]||null;}
-T.query=function(q,cb){const p=(async()=>{const r=await orig(q||{});
-if(q&&q.active&&r.every(own)){const t=await real();return t?[t]:[];}return r;})();
+T.query=function(q,cb){const p=(async()=>{if(isPage&&selfId===null&&T.getCurrent){try{const c=await T.getCurrent();if(c)selfId=c.id;}catch(_){}}
+const r=await orig(q||{});
+if(q&&q.active&&(r.length===0||r.every(own))){const t=await real();if(t==='none')return [];return t?[t]:r;}return r;})();
 if(typeof cb==='function'){p.then(cb,()=>cb([]));return;}return p;};
 if(isPage&&globalThis.__sbActiveHint&&C.runtime.onMessage)C.runtime.onMessage.addListener((m,_s,reply)=>{if(m&&m.__sbActiveTab){reply(globalThis.__sbActiveHint);}});
 }catch(_){}})();"#;
 
-const SHIM_MARK: &str = "/*searchable:tabs-shim:1*/";
+const SHIM_MARK: &str = "/*searchable:tabs-shim:2*/";
+/// Marker of the first shim version (replaced by the current one).
+const OLD_MARKS: &[&str] = &["/*searchable:tabs-shim:1*/"];
 
 /// Adds [`TABS_SHIM`] to the start of an installed extension's background script. Returns true
 /// when files were changed (the extension then needs to be reloaded once).
@@ -55,10 +58,18 @@ pub fn ensure_shim(dir: &Path) -> bool {
         }
         let path = dir.join(rel);
         let Ok(bytes) = std::fs::read(&path) else { return false };
-        let orig = String::from_utf8_lossy(&bytes);
-        let orig = orig.trim_start_matches('\u{feff}');
-        if orig.starts_with(SHIM_MARK) || orig.starts_with("\"use strict\";\n/*searchable") {
+        let text = String::from_utf8_lossy(&bytes);
+        let mut orig = text.trim_start_matches('\u{feff}');
+        let body = orig.strip_prefix("\"use strict\";\n").unwrap_or(orig);
+        if body.starts_with(SHIM_MARK) {
             return false;
+        }
+        // An older shim is taken out (it ends at its first "}catch(_){}})();" line).
+        if OLD_MARKS.iter().any(|m| body.starts_with(m)) {
+            match body.find("}catch(_){}})();\n") {
+                Some(i) => orig = &body[i + "}catch(_){}})();\n".len()..],
+                None => return false,
+            }
         }
         // Keep a leading "use strict" directive effective for the original code.
         let t = orig.trim_start();
@@ -68,7 +79,12 @@ pub fn ensure_shim(dir: &Path) -> bool {
     }
     if let Some(list) = m["background"]["scripts"].as_array() {
         if list.iter().any(|v| v.as_str() == Some("__searchable_shim.js")) {
-            return false;
+            // Already listed: just keep the file current.
+            let path = dir.join("__searchable_shim.js");
+            if std::fs::read_to_string(&path).map(|t| t == shim).unwrap_or(false) {
+                return false;
+            }
+            return std::fs::write(path, &shim).is_ok();
         }
         if std::fs::write(dir.join("__searchable_shim.js"), &shim).is_err() {
             return false;

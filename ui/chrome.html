@@ -357,8 +357,8 @@ function anchorBelow(el, right) {
 }
 $('#menu').onclick = function () { const a = anchorBelow(this, true); openPopup('menu', this, { c: 'menu', x: a.x, y: a.y }); };
 $('#exts').onclick = function () { const a = anchorBelow(this, true); openPopup('menu', this, { c: 'extMenu', x: a.x, y: a.y }); };
-function openDownloads() { const b = $('#downloads'); const a = anchorBelow(b, true); openPopup('menu', b, { c: 'downloads', x: a.x, y: a.y }); }
-$('#downloads').onclick = openDownloads;
+function openDownloads(force) { const b = $('#downloads'); const a = anchorBelow(b, true); openPopup('menu', b, { c: 'downloads', x: a.x, y: a.y, open: force === true }); }
+$('#downloads').onclick = () => openDownloads(false);
 function renderDownloadBadge(d) {
   const b = $('#downloads');
   const k = d ? (d.n + ':' + (d.p < 0 ? -1 : Math.round(d.p * 100))) : '';
@@ -905,7 +905,7 @@ onMessage((m) => {
       break;
     case 'bar': renderBar(m); break;
     case 'star': starClick(); break;
-    case 'openDownloads': openDownloads(); break;
+    case 'openDownloads': openDownloads(m.open === true); break;
     case 'popupClosed':
       popupOpen = null; openFrom = null;
       document.querySelectorAll('.nav.open, #acct.open').forEach((b) => b.classList.remove('open'));
