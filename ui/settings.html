@@ -1,0 +1,357 @@
+<!doctype html>
+<html data-theme="">
+<head>
+<meta charset="utf-8">
+<title>Settings</title>
+<style>
+/*COMMON_CSS*/
+.wrap { display: flex; gap: 36px; max-width: 980px; margin: 0 auto; padding: 48px 24px 96px; animation: pageIn .3s cubic-bezier(.2,.7,.3,1); }
+nav.side { width: 190px; flex: none; position: sticky; top: 48px; align-self: flex-start; }
+nav.side a {
+  display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 12px; border-radius: 10px;
+  text-decoration: none; color: var(--text-2); font-weight: 550;
+}
+nav.side a:hover { background: var(--hover); color: var(--text); }
+nav.side a.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+.content { flex: 1; min-width: 0; }
+section { scroll-margin-top: 24px; }
+.ext-icon { width: 32px; height: 32px; border-radius: 9px; background: var(--surface-2); display: flex; align-items: center; justify-content: center; flex: none; overflow: hidden; color: var(--text-2); }
+.ext-icon img { width: 24px; height: 24px; }
+.ext-id { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--text-3); }
+.sites { display: flex; flex-wrap: wrap; gap: 6px; }
+.sites .chip { padding-right: 4px; }
+.sites .chip button { border: none; background: transparent; width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: inherit; padding: 0; }
+.sites .chip button:hover { background: var(--press); }
+.inline { display: flex; gap: 8px; width: 100%; }
+.inline .field { flex: 1; }
+.clear-kinds { display: flex; flex-wrap: wrap; gap: 6px; }
+.about-logo { width: 44px; height: 44px; border-radius: 12px; }
+.acct-row { align-items: flex-start; padding-top: 16px; padding-bottom: 16px; }
+.pic-btn { cursor: pointer; border-radius: 50%; position: relative; }
+.pic-btn::after { content: "Edit"; position: absolute; inset: 0; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; font-size: 11px;
+  font-weight: 600; display: flex; align-items: center; justify-content: center; opacity: 0; transition: opacity .15s; }
+.pic-btn:hover::after { opacity: 1; }
+.acct-actions { display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
+.acct-actions .btn { height: 30px; font-size: 12.5px; }
+@media (max-width: 760px) { nav.side { display: none; } .wrap { padding-top: 32px; } }
+</style>
+</head>
+<body class="page">
+<div class="wrap">
+  <nav class="side">
+    <a href="#appearance" data-icon="sun">Appearance</a>
+    <a href="#search" data-icon="search">Search</a>
+    <a href="#privacy" data-icon="shield">Privacy</a>
+    <a href="#performance" data-icon="bolt">Performance</a>
+    <a href="#accounts" data-icon="private">Accounts</a>
+    <a href="#extensions" data-icon="puzzle">Extensions</a>
+    <a href="#system" data-icon="window">System</a>
+  </nav>
+  <div class="content">
+    <h1>Settings</h1>
+    <div class="muted">Changes apply instantly.</div>
+
+    <section id="appearance">
+      <h2>Appearance</h2>
+      <div class="card">
+        <div class="row"><div class="grow"><div class="label">Theme</div><div class="desc">Black, white, or follow Windows.</div></div>
+          <div class="seg" data-key="theme"><button data-v="system">Auto</button><button data-v="light">Light</button><button data-v="dark">Dark</button></div></div>
+        <div class="row"><div class="grow"><div class="label">Bookmarks</div><div class="desc">Always-visible icons of your favorite sites (Ctrl+Shift+B). Drag to reorder, right-click to edit.</div></div>
+          <div class="switch" data-key="bookmarks_bar"></div></div>
+        <div class="row"><div class="grow"><div class="label">Bookmarks position</div><div class="desc">A sidebar beside the page, or a bar under the address bar.</div></div>
+          <div class="seg" data-key="bookmarks_side"><button data-v="left">Left</button><button data-v="right">Right</button><button data-v="top">Top</button></div></div>
+        <div class="row"><div class="grow"><div class="label">Short site names on tabs</div><div class="desc">Tabs show just the site ("Discord", "YouTube"); the full page title appears on hover.</div></div>
+          <div class="switch" data-key="tab_site_names"></div></div>
+        <div class="row"><div class="grow"><div class="label">Glance</div><div class="desc">Alt+click a link to preview it in a floating window. Open it as a tab from there, or press Esc to close.</div></div>
+          <div class="switch" data-key="glance"></div></div>
+        <div class="row"><div class="grow"><div class="label">Rounded page corners</div><div class="desc">Shows pages as a rounded card inside the window.</div></div>
+          <div class="switch" data-key="rounded_pages"></div></div>
+      </div>
+    </section>
+
+    <section id="search">
+      <h2>Search &amp; startup</h2>
+      <div class="card">
+        <div class="row"><div class="grow"><div class="label">Search engine</div><div class="desc">Used by the address bar and new tab page.</div></div>
+          <div class="select-wrap"><select class="field" id="engine"></select></div></div>
+        <div class="row"><div class="grow"><div class="label">Suggest from history</div><div class="desc">Show matching pages you've visited while typing. Nothing is sent online.</div></div>
+          <div class="switch" data-key="suggest_history"></div></div>
+        <div class="row"><div class="grow"><div class="label">Search suggestions</div><div class="desc">Suggestions from your search engine while you type in the address bar.</div></div>
+          <div class="switch" data-key="search_suggest"></div></div>
+        <div class="row"><div class="grow"><div class="label">On startup</div></div>
+          <div class="seg" data-key="startup"><button data-v="restore">Restore tabs</button><button data-v="newtab">New tab</button></div></div>
+      </div>
+    </section>
+
+    <section id="privacy">
+      <h2>Privacy &amp; security</h2>
+      <div class="card">
+        <div class="row"><div class="grow"><div class="label">Block ads &amp; trackers</div><div class="desc" id="lists-info">EasyList, EasyPrivacy, uBlock filters and anti-adblock lists, updated automatically.</div></div>
+          <button class="btn ghost" id="update-lists">Update now</button><div class="switch" data-key="adblock"></div></div>
+        <div class="row" id="sites-row"><div class="grow"><div class="label">Sites where ads are allowed</div><div class="desc">Use the shield in the address bar to add a site.</div><div class="sites" id="sites" style="margin-top:8px"></div></div></div>
+        <div class="row"><div class="grow"><div class="label">Tracking prevention</div><div class="desc">Strict may break some sites.</div></div>
+          <div class="seg" data-key="tracking"><button data-v="basic">Basic</button><button data-v="balanced">Balanced</button><button data-v="strict">Strict</button></div></div>
+        <div class="row"><div class="grow"><div class="label">Offer to save passwords</div></div><div class="switch" data-key="passwords"></div></div>
+        <div class="row"><div class="grow"><div class="label">Autofill forms</div><div class="desc">Addresses and other form entries.</div></div><div class="switch" data-key="autofill"></div></div>
+        <div class="row"><div class="grow"><div class="label">Clear browsing data</div>
+            <div class="clear-kinds" style="margin-top:8px">
+              <button class="chip on" data-clear="history">History</button>
+              <button class="chip on" data-clear="cookies">Cookies &amp; site data</button>
+              <button class="chip on" data-clear="cache">Cached files</button>
+              <button class="chip" data-clear="downloads">Download list</button>
+              <button class="chip" data-clear="passwords">Passwords</button>
+              <button class="chip" data-clear="autofill">Autofill</button>
+            </div></div>
+          <button class="btn" id="clear">Clear</button></div>
+      </div>
+    </section>
+
+    <section id="performance">
+      <h2>Performance</h2>
+      <div class="card">
+        <div class="row"><div class="grow"><div class="label">Put background tabs to sleep</div><div class="desc">Sleeping tabs stop using CPU and free memory. Tabs playing audio stay awake.</div></div>
+          <div class="select-wrap"><select class="field" data-num="sleep_minutes">
+            <option value="0">Never</option><option value="1">After 1 minute</option><option value="5">After 5 minutes</option>
+            <option value="15">After 15 minutes</option><option value="30">After 30 minutes</option></select></div></div>
+        <div class="row"><div class="grow"><div class="label">Unload sleeping tabs</div><div class="desc">Frees all of a tab's memory. It reloads when you open it.</div></div>
+          <div class="select-wrap"><select class="field" data-num="discard_minutes">
+            <option value="0">Never</option><option value="15">After 15 minutes</option><option value="30">After 30 minutes</option>
+            <option value="60">After 1 hour</option><option value="240">After 4 hours</option></select></div></div>
+      </div>
+    </section>
+
+    <section id="accounts">
+      <h2>Accounts</h2>
+      <div class="card" id="profiles"></div>
+      <div class="toolbar-row"><button class="btn" id="profile-add" data-icon="plus">Add account</button>
+        <span class="desc faint small">Each account has its own Google sign-in, cookies, passwords and extensions. History and bookmarks are shared.</span></div>
+    </section>
+
+    <section id="extensions">
+      <h2>Extensions</h2>
+      <div class="card">
+        <div class="row"><div class="grow"><div class="label">Add from Chrome Web Store</div>
+            <div class="desc">Open an extension in the store and press “Add to Searchable” in the address bar, or paste its link here.</div>
+            <form class="inline" id="ext-form" style="margin-top:10px" autocomplete="off">
+              <input class="field" id="ext-url" placeholder="https://chromewebstore.google.com/detail/…" spellcheck="false">
+              <button class="btn primary" id="ext-add">Add</button>
+            </form></div></div>
+        <div class="row"><div class="grow"><div class="label">Load unpacked extension</div><div class="desc">For developers: a folder containing manifest.json.</div></div>
+          <button class="btn" id="ext-load" data-icon="folder">Choose folder</button>
+          <button class="btn ghost" id="ext-store" data-icon="store">Browse store</button></div>
+        <div id="ext-list"></div>
+      </div>
+      <div class="desc faint small" style="margin:10px 6px 0">Extensions run on the Chromium engine. Most extensions (ad blockers, password managers, dark mode, translators) work; a few that depend on Chrome-only browser features may not.</div>
+    </section>
+
+    <section id="system">
+      <h2>System</h2>
+      <div class="card">
+        <div class="row"><div class="grow"><div class="label">Import from another browser</div><div class="desc">Bookmarks, history and extensions from Chrome, Edge, Brave, Helium, Firefox and more.</div></div>
+          <a class="btn" href="searchable://welcome/#import">Import</a>
+          <a class="btn ghost" href="searchable://welcome/">Run setup again</a></div>
+        <div class="row"><div class="grow"><div class="label">Default browser</div><div class="desc">Open links from other apps in Searchable.</div></div>
+          <button class="btn" id="default">Make default</button></div>
+        <div class="row"><div class="grow"><div class="label">Data folder</div><div class="desc" id="datadir"></div></div>
+          <button class="btn ghost" id="opendir" data-icon="external">Open</button></div>
+        <div class="row"><img class="about-logo" src="searchable://settings/icon.png" alt="">
+          <div class="grow"><div class="label">Searchable <span id="ver"></span></div><div class="desc" id="engine-ver"></div></div></div>
+      </div>
+    </section>
+  </div>
+</div>
+<script>
+/*COMMON_JS*/
+let S = {}, info = {};
+const $ = (s) => document.querySelector(s);
+function set(key, value) { send({ c: 'set', key, value }); }
+
+document.querySelectorAll('.seg[data-key]').forEach((seg) => {
+  seg.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b) set(seg.dataset.key, b.dataset.v);
+  });
+});
+document.querySelectorAll('.switch[data-key]').forEach((sw) => {
+  sw.addEventListener('click', () => set(sw.dataset.key, !sw.classList.contains('on')));
+});
+document.querySelectorAll('select[data-num]').forEach((sel) => {
+  sel.addEventListener('change', () => set(sel.dataset.num, +sel.value));
+});
+$('#engine').addEventListener('change', (e) => set('search', e.target.value));
+$('#update-lists').onclick = () => send({ c: 'updateLists' });
+document.querySelectorAll('[data-clear]').forEach((c) => c.addEventListener('click', () => c.classList.toggle('on')));
+let clearArmed = false;
+$('#clear').onclick = () => {
+  if (!clearArmed) {
+    clearArmed = true;
+    $('#clear').textContent = 'Click again to clear';
+    setTimeout(() => { clearArmed = false; $('#clear').textContent = 'Clear'; }, 3000);
+    return;
+  }
+  clearArmed = false;
+  $('#clear').textContent = 'Clear';
+  const msg = { c: 'clearData' };
+  document.querySelectorAll('[data-clear]').forEach((c) => { msg[c.dataset.clear] = c.classList.contains('on'); });
+  send(msg);
+};
+$('#ext-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const v = $('#ext-url').value.trim();
+  if (v) send({ c: 'extInstall', text: v });
+});
+$('#ext-load').onclick = () => send({ c: 'extLoad' });
+$('#ext-store').onclick = () => { location.href = 'https://chromewebstore.google.com/'; };
+$('#default').onclick = () => send({ c: 'makeDefault' });
+$('#profile-add').onclick = () => send({ c: 'profileAdd' });
+const PALETTE = ['#6e6e73', '#e5484d', '#f76b15', '#e2a336', '#30a46c', '#0090ff', '#8e4ec6', '#d6409f'];
+function renderProfiles(list) {
+  $('#profiles').innerHTML = (list || []).map((p) => {
+    const sw = PALETTE.map((c) => '<button class="' + (c === p.color ? 'on' : '') + '" data-color="' + c + '" style="background:' + c + '" title="' + c + '"></button>').join('');
+    return '<div class="row acct-row" data-profile="' + esc(p.id) + '">' +
+      '<label class="pic-btn" title="Change picture">' + acctAvatar(p, 52) + '<input type="file" accept="image/*" data-pic hidden></label>' +
+      '<div class="grow"><input class="field" data-rename value="' + esc(p.name) + '" spellcheck="false" style="height:32px;width:min(260px,100%)">' +
+      '<div class="desc" style="margin:6px 0 8px">' + esc(p.email || 'Not signed in to Google') + '</div>' +
+      '<div class="swatches">' + sw + '</div></div>' +
+      '<div class="acct-actions">' +
+      (p.email ? '<button class="btn ghost" data-signout>Sign out of Google</button>' : '<button class="btn primary" data-signin>Sign in to Google</button>') +
+      '<button class="btn ghost" data-open>New tab</button>' +
+      (p.picture ? '<button class="btn ghost" data-nopic>Remove picture</button>' : '') +
+      (p.id === 'main' ? '' : '<button class="btn ghost danger" data-remove-profile>Remove</button>') + '</div></div>';
+  }).join('');
+}
+function readPicture(file, done) {
+  const r = new FileReader();
+  r.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = c.height = 128;
+      const s = Math.min(img.width, img.height);
+      c.getContext('2d').drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, 128, 128);
+      done(c.toDataURL('image/jpeg', 0.88));
+    };
+    img.src = r.result;
+  };
+  r.readAsDataURL(file);
+}
+$('#profiles').addEventListener('click', (e) => {
+  const row = e.target.closest('[data-profile]');
+  if (!row) return;
+  const id = row.dataset.profile;
+  const color = e.target.closest('[data-color]');
+  if (color) send({ c: 'profileColor', id, color: color.dataset.color });
+  else if (e.target.closest('[data-signin]')) send({ c: 'profileSignIn', id });
+  else if (e.target.closest('[data-signout]')) send({ c: 'profileSignOut', id });
+  else if (e.target.closest('[data-nopic]')) send({ c: 'profilePicture', id, data: '' });
+  else if (e.target.closest('[data-open]')) send({ c: 'profileOpen', id });
+  else if (e.target.closest('[data-remove-profile]')) {
+    const b = e.target.closest('[data-remove-profile]');
+    if (b.dataset.armed) send({ c: 'profileRemove', id });
+    else { b.dataset.armed = '1'; b.textContent = 'Click again: deletes its sign-ins'; setTimeout(() => { delete b.dataset.armed; b.textContent = 'Remove'; }, 3000); }
+  }
+});
+$('#profiles').addEventListener('change', (e) => {
+  const row = e.target.closest('[data-profile]');
+  if (!row) return;
+  const id = row.dataset.profile;
+  if (e.target.matches('[data-rename]')) send({ c: 'profileRename', id, name: e.target.value });
+  else if (e.target.matches('[data-pic]') && e.target.files[0]) readPicture(e.target.files[0], (data) => send({ c: 'profilePicture', id, data }));
+});
+$('#opendir').onclick = () => send({ c: 'openDataDir' });
+$('#sites').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-site]');
+  if (b) set('adblock_off_sites', (S.adblock_off_sites || []).filter((h) => h !== b.dataset.site));
+});
+$('#ext-list').addEventListener('click', (e) => {
+  const row = e.target.closest('[data-ext]');
+  if (!row) return;
+  const id = row.dataset.ext;
+  if (e.target.closest('[data-toggle]')) send({ c: 'extToggle', id, on: !e.target.closest('[data-toggle]').classList.contains('on') });
+  else if (e.target.closest('[data-remove]')) send({ c: 'extRemove', id });
+  else if (e.target.closest('[data-options]')) send({ c: 'extOptions', id });
+});
+
+function renderExts(list, installing) {
+  $('#ext-add').disabled = !!installing;
+  $('#ext-add').textContent = installing ? 'Adding…' : 'Add';
+  $('#ext-list').innerHTML = (list || []).map((x) =>
+    '<div class="row" data-ext="' + esc(x.id) + '"><div class="ext-icon">' + (x.icon ? '<img src="' + esc(x.icon) + '" alt="">' : icon('puzzle', 18)) + '</div>' +
+    '<div class="grow"><div class="label">' + esc(x.name || x.id) + '</div><div class="ext-id">' + esc(x.id) + '</div></div>' +
+    (x.options ? '<button class="btn ghost" data-options>Options</button>' : '') +
+    '<button class="btn ghost danger" data-remove>Remove</button>' +
+    '<div class="switch' + (x.enabled ? ' on' : '') + '" data-toggle></div></div>'
+  ).join('');
+}
+function render() {
+  document.querySelectorAll('.seg[data-key]').forEach((seg) => {
+    seg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', S[seg.dataset.key] === b.dataset.v));
+  });
+  document.querySelectorAll('.switch[data-key]').forEach((sw) => sw.classList.toggle('on', !!S[sw.dataset.key]));
+  document.querySelectorAll('select[data-num]').forEach((sel) => {
+    const v = String(S[sel.dataset.num]);
+    if (![...sel.options].some((o) => o.value === v)) sel.insertAdjacentHTML('beforeend', '<option value="' + esc(v) + '">After ' + esc(v) + ' minutes</option>');
+    sel.value = v;
+  });
+  $('#engine').innerHTML = (info.engines || []).map((e) => '<option value="' + esc(e.id) + '">' + esc(e.name) + '</option>').join('');
+  $('#engine').value = S.search;
+  const sites = S.adblock_off_sites || [];
+  $('#sites-row').style.display = sites.length ? 'flex' : 'none';
+  $('#sites').innerHTML = sites.map((h) => '<span class="chip">' + esc(h) + '<button data-site="' + esc(h) + '" title="Block ads again">' + icon('close', 12, 2) + '</button></span>').join('');
+  let li = 'EasyList, EasyPrivacy, uBlock filters and anti-adblock lists, updated automatically.';
+  if (info.listsUpdated) li += ' Last update ' + new Date(info.listsUpdated).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) + '.';
+  if (info.listsError) li += ' Update failed: ' + info.listsError;
+  $('#lists-info').textContent = li;
+  $('#datadir').textContent = info.dataDir || '';
+  $('#ver').textContent = info.version || '';
+  $('#engine-ver').textContent = info.engine ? 'Engine: Chromium ' + info.engine.split(' ')[0] : '';
+  renderExts(info.extensions, info.installing);
+  renderProfiles(info.profiles);
+}
+
+function markNav() {
+  const secs = [...document.querySelectorAll('section')];
+  let cur = secs[0].id;
+  for (const s of secs) if (s.getBoundingClientRect().top < 140) cur = s.id;
+  document.querySelectorAll('nav.side a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === '#' + cur));
+}
+document.addEventListener('scroll', markNav, { passive: true });
+function goTo(hash, smooth) {
+  const el = hash && document.querySelector(hash);
+  if (!el) return;
+  el.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+  document.querySelectorAll('nav.side a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === hash));
+}
+document.querySelector('nav.side').addEventListener('click', (e) => {
+  const a = e.target.closest('a[href^="#"]');
+  if (!a) return;
+  e.preventDefault();
+  history.replaceState(null, '', a.getAttribute('href'));
+  goTo(a.getAttribute('href'), true);
+});
+window.addEventListener('hashchange', () => goTo(location.hash, true));
+let firstPaint = true;
+
+onMessage((m) => {
+  if (m.t === 'settings') {
+    S = m.settings || {};
+    info = m;
+    render();
+    if (firstPaint && location.hash) requestAnimationFrame(() => goTo(location.hash, false));
+    else markNav();
+    firstPaint = false;
+  } else if (m.t === 'profiles') {
+    info.profiles = m.profiles;
+    renderProfiles(m.profiles);
+  } else if (m.t === 'extensions') {
+    info.extensions = m.extensions;
+    info.installing = m.installing;
+    renderExts(m.extensions, m.installing);
+    $('#ext-url').value = '';
+  }
+});
+send({ c: 'getSettings' });
+
+</script>
+</body>
+</html>

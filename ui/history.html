@@ -1,0 +1,100 @@
+<!doctype html>
+<html data-theme="">
+<head>
+<meta charset="utf-8">
+<title>History</title>
+<style>
+/*COMMON_CSS*/
+.day { margin-top: 26px; }
+.day h2 { margin-top: 0; }
+.day .card { padding: 6px; }
+.time { width: 66px; flex: none; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.list-item .avatar { width: 28px; height: 28px; border-radius: 8px; font-size: 12px; }
+.list-item .avatar img { width: 16px; height: 16px; }
+#more { display: none; margin: 22px auto 0; }
+</style>
+</head>
+<body class="page">
+<main>
+  <h1>History</h1>
+  <div class="muted">Everything you've visited, stored only on this device.</div>
+  <div class="toolbar-row">
+    <div class="search-wrap"><span data-icon="search"></span><input id="q" class="field search" placeholder="Search history" autocomplete="off" spellcheck="false"></div>
+    <button class="btn" id="clear" data-icon="trash">Clear history</button>
+  </div>
+  <div id="list"></div>
+  <div class="center"><button class="btn" id="more">Show more</button></div>
+</main>
+<script>
+/*COMMON_JS*/
+const list = document.getElementById('list'), q = document.getElementById('q'), more = document.getElementById('more');
+let items = [], lastTs = 0, query = '';
+
+function dayLabel(ts) {
+  const d = new Date(ts), now = new Date();
+  const start = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((start(now) - start(d)) / 86400000);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  return d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+}
+function render() {
+  if (!items.length) { list.innerHTML = '<div class="empty">' + (query ? 'No matches' : 'No history yet') + '</div>'; return; }
+  let html = '', cur = '';
+  for (const it of items) {
+    const label = dayLabel(it.ts);
+    if (label !== cur) {
+      if (cur) html += '</div></div>';
+      cur = label;
+      html += '<div class="day"><h2>' + esc(label) + '</h2><div class="card">';
+    }
+    const time = new Date(it.ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    html += '<a class="list-item" href="' + esc(it.url) + '" data-url="' + esc(it.url) + '"><span class="time">' + time + '</span>' +
+      avatar(it.url, it.title, it.icon) + '<div class="grow"><div class="title">' + esc(it.title || it.url) + '</div><div class="sub">' + esc(hostOf(it.url) || it.url) + '</div></div>' +
+      '<div class="actions"><button class="icon-btn" data-del title="Remove from history">' + icon('close', 15) + '</button></div></a>';
+  }
+  html += '</div></div>';
+  list.innerHTML = html;
+}
+function load(append) {
+  send({ c: 'history', q: query, before: append ? lastTs : 0 });
+}
+list.addEventListener('click', (e) => {
+  const del = e.target.closest('[data-del]');
+  if (!del) return;
+  e.preventDefault();
+  const row = del.closest('[data-url]');
+  const url = row.dataset.url;
+  send({ c: 'historyDelete', urls: [url] });
+  items = items.filter((i) => i.url !== url);
+  render();
+});
+let timer = 0;
+q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { query = q.value.trim(); load(false); }, 120); });
+more.onclick = () => load(true);
+const clear = document.getElementById('clear');
+let armed = false;
+clear.onclick = () => {
+  if (!armed) {
+    armed = true;
+    clear.lastChild.textContent = 'Click again to clear everything';
+    setTimeout(() => { armed = false; clear.lastChild.textContent = 'Clear history'; }, 3000);
+    return;
+  }
+  armed = false;
+  clear.lastChild.textContent = 'Clear history';
+  send({ c: 'historyClear' });
+  toast('History cleared');
+};
+onMessage((m) => {
+  if (m.t !== 'history') return;
+  if (m.q !== query) return;
+  items = m.before ? items.concat(m.items) : m.items;
+  if (m.items.length) lastTs = m.items[m.items.length - 1].ts;
+  more.style.display = m.items.length >= 150 ? 'inline-flex' : 'none';
+  render();
+});
+load(false);
+</script>
+</body>
+</html>

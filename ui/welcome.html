@@ -1,0 +1,216 @@
+<!doctype html>
+<html data-theme="">
+<head>
+<meta charset="utf-8">
+<title>Welcome</title>
+<style>
+/*COMMON_CSS*/
+body.page { display: flex; align-items: center; justify-content: center; padding: 32px 20px; }
+.wizard { width: min(620px, 100%); }
+.dots { display: flex; gap: 6px; justify-content: center; margin-bottom: 26px; }
+.dots i { width: 6px; height: 6px; border-radius: 3px; background: var(--press); transition: width .25s, background .25s; }
+.dots i.on { width: 22px; background: var(--text); }
+.step { display: none; animation: in .35s cubic-bezier(.2,.7,.3,1); }
+.step.on { display: block; }
+@keyframes in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+.step h1 { text-align: center; font-size: 32px; }
+.lead { text-align: center; color: var(--text-2); font-size: 15px; margin: 0 auto 28px; max-width: 460px; line-height: 1.5; }
+.logo { display: block; width: 84px; height: 84px; margin: 0 auto 22px; border-radius: 22px; box-shadow: var(--shadow); }
+.nav { display: flex; justify-content: center; gap: 10px; margin-top: 30px; }
+.nav .btn { height: 40px; padding: 0 22px; font-size: 14px; }
+.themes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.theme {
+  border: 2px solid transparent; border-radius: 18px; padding: 10px; background: var(--surface); box-shadow: var(--shadow-sm);
+  text-align: center; font-weight: 600; transition: border-color .15s, transform .1s;
+}
+.theme:hover { transform: translateY(-2px); }
+.theme.on { border-color: var(--text); }
+.preview { height: 86px; border-radius: 11px; overflow: hidden; margin-bottom: 10px; position: relative; }
+.preview .bar { height: 22px; display: flex; align-items: center; gap: 4px; padding: 0 7px; }
+.preview .bar b { display: block; height: 10px; border-radius: 4px; flex: 1; }
+.preview .bar b:first-child { flex: 0 0 34px; }
+.pv-light { background: #fff; } .pv-light .bar { background: #f4f4f4; } .pv-light .bar b { background: #e2e2e2; }
+.pv-dark { background: #161616; } .pv-dark .bar { background: #0d0d0d; } .pv-dark .bar b { background: #2a2a2a; }
+.pv-auto { background: linear-gradient(110deg, #fff 50%, #161616 50%); }
+.pv-auto .bar { background: linear-gradient(110deg, #f4f4f4 50%, #0d0d0d 50%); }
+.pv-auto .bar b { background: #888; opacity: .35; }
+.preview .lines { padding: 10px; display: grid; gap: 6px; }
+.preview .lines i { display: block; height: 6px; border-radius: 3px; background: currentColor; opacity: .14; }
+.pv-light .lines { color: #000; } .pv-dark .lines { color: #fff; } .pv-auto .lines { color: #888; }
+.choices .row { cursor: default; }
+.choices .row:hover { background: var(--hover); }
+.radio { width: 20px; height: 20px; border-radius: 50%; border: 2px solid var(--press); flex: none; position: relative; }
+.on > .radio { border-color: var(--text); }
+.on > .radio::after { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--text); }
+.src-meta { font-size: 12px; color: var(--text-3); }
+.kinds { display: flex; gap: 6px; justify-content: center; margin: 16px 0 0; flex-wrap: wrap; }
+.note { margin-top: 16px; font-size: 12px; color: var(--text-3); text-align: center; line-height: 1.5; }
+.result { text-align: center; margin-top: 18px; font-weight: 550; min-height: 20px; }
+.tips { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.tip { background: var(--surface); border-radius: 14px; padding: 12px 14px; box-shadow: var(--shadow-sm); display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.tip kbd { font-family: inherit; font-size: 12px; color: var(--text-2); background: var(--surface-2); padding: 3px 8px; border-radius: 7px; white-space: nowrap; }
+.link { background: none; border: none; color: var(--text-2); text-decoration: underline; font-size: 13px; }
+.link:hover { color: var(--text); }
+</style>
+</head>
+<body class="page">
+<div class="wizard">
+  <div class="dots" id="dots"></div>
+
+  <section class="step" data-step="welcome">
+    <img class="logo" src="searchable://welcome/icon.png" alt="">
+    <h1>Welcome to Searchable</h1>
+    <p class="lead">A fast, quiet browser with nothing you don't need. Let's set it up — it takes about 30 seconds.</p>
+    <div class="nav"><button class="btn primary" data-next>Get started</button></div>
+  </section>
+
+  <section class="step" data-step="look">
+    <h1>Pick a look</h1>
+    <p class="lead">Black, white, or follow Windows. You can change this any time from the menu.</p>
+    <div class="themes" id="themes">
+      <button class="theme" data-theme-v="system"><div class="preview pv-auto"><div class="bar"><b></b><b></b></div><div class="lines"><i></i><i></i><i></i></div></div>Auto</button>
+      <button class="theme" data-theme-v="light"><div class="preview pv-light"><div class="bar"><b></b><b></b></div><div class="lines"><i></i><i></i><i></i></div></div>Light</button>
+      <button class="theme" data-theme-v="dark"><div class="preview pv-dark"><div class="bar"><b></b><b></b></div><div class="lines"><i></i><i></i><i></i></div></div>Dark</button>
+    </div>
+    <div class="nav"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next>Continue</button></div>
+  </section>
+
+  <section class="step" data-step="search">
+    <h1>Choose a search engine</h1>
+    <p class="lead">Used when you type in the address bar.</p>
+    <div class="card choices" id="engines"></div>
+    <div class="nav"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next>Continue</button></div>
+  </section>
+
+  <section class="step" data-step="import">
+    <h1>Bring your stuff</h1>
+    <p class="lead">Import bookmarks, history and extensions from a browser you already use.</p>
+    <div class="card choices" id="sources"><div class="empty">Looking for browsers…</div></div>
+    <div class="kinds">
+      <button class="chip on" data-kind="bookmarks">Bookmarks</button>
+      <button class="chip on" data-kind="history">History</button>
+      <button class="chip on" data-kind="extensions">Extensions</button>
+    </div>
+    <div class="result" id="import-result"></div>
+    <div class="note">Not listed? <button class="link" id="pick">Choose a profile folder</button><br>
+      Saved passwords and cookies can't be imported: browsers encrypt them so only they can read them.
+      Export passwords from your old browser into a password manager extension instead.</div>
+    <div class="nav"><button class="btn ghost" data-back>Back</button><button class="btn" id="import-btn" disabled>Import</button><button class="btn primary" data-next>Continue</button></div>
+  </section>
+
+  <section class="step" data-step="privacy">
+    <h1>Privacy &amp; speed</h1>
+    <p class="lead">Sensible defaults. Everything here stays on your PC.</p>
+    <div class="card">
+      <div class="row"><div class="grow"><div class="label">Block ads &amp; trackers</div><div class="desc">Pages load faster and use less memory.</div></div><div class="switch" data-key="adblock"></div></div>
+      <div class="row"><div class="grow"><div class="label">Tracking prevention</div></div>
+        <div class="seg" data-key="tracking"><button data-v="basic">Basic</button><button data-v="balanced">Balanced</button><button data-v="strict">Strict</button></div></div>
+      <div class="row"><div class="grow"><div class="label">Sleeping tabs</div><div class="desc">Background tabs rest after 5 minutes to save memory and battery.</div></div><div class="switch" id="sleep"></div></div>
+    </div>
+    <div class="nav"><button class="btn ghost" data-back>Back</button><button class="btn primary" data-next>Continue</button></div>
+  </section>
+
+  <section class="step" data-step="default">
+    <h1>Make it your default?</h1>
+    <p class="lead">Open links from other apps in Searchable. Windows will ask you to confirm.</p>
+    <div class="nav"><button class="btn ghost" data-back>Back</button><button class="btn" data-next>Not now</button><button class="btn primary" id="default">Make default</button></div>
+  </section>
+
+  <section class="step" data-step="done">
+    <h1>You're all set</h1>
+    <p class="lead">A few shortcuts worth knowing:</p>
+    <div class="tips">
+      <div class="tip">New tab <kbd>Ctrl+T</kbd></div>
+      <div class="tip">Reopen closed tab <kbd>Ctrl+Shift+T</kbd></div>
+      <div class="tip">Search or go to address <kbd>Ctrl+L</kbd></div>
+      <div class="tip">Private window <kbd>Ctrl+Shift+N</kbd></div>
+      <div class="tip">Bookmark page <kbd>Ctrl+D</kbd></div>
+      <div class="tip">Switch tabs <kbd>Ctrl+Tab</kbd></div>
+    </div>
+    <div class="nav"><button class="btn primary" id="finish">Start browsing</button></div>
+  </section>
+</div>
+<script>
+/*COMMON_JS*/
+const steps = [...document.querySelectorAll('.step')];
+let cur = 0, S = {}, info = {}, sources = [], chosen = null, importing = false;
+const $ = (s) => document.querySelector(s);
+$('#dots').innerHTML = steps.map(() => '<i></i>').join('');
+function go(i) {
+  cur = Math.max(0, Math.min(steps.length - 1, i));
+  steps.forEach((s, k) => s.classList.toggle('on', k === cur));
+  [...$('#dots').children].forEach((d, k) => d.classList.toggle('on', k === cur));
+  if (steps[cur].dataset.step === 'import') send({ c: 'importScan' });
+}
+document.addEventListener('click', (e) => {
+  if (e.target.closest('[data-next]')) go(cur + 1);
+  else if (e.target.closest('[data-back]')) go(cur - 1);
+});
+function set(key, value) { send({ c: 'set', key, value }); }
+
+$('#themes').addEventListener('click', (e) => { const b = e.target.closest('[data-theme-v]'); if (b) set('theme', b.dataset.themeV); });
+$('#engines').addEventListener('click', (e) => { const r = e.target.closest('[data-engine]'); if (r) set('search', r.dataset.engine); });
+document.querySelectorAll('.switch[data-key]').forEach((sw) => sw.addEventListener('click', () => set(sw.dataset.key, !sw.classList.contains('on'))));
+document.querySelectorAll('.seg[data-key]').forEach((seg) => seg.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) set(seg.dataset.key, b.dataset.v); }));
+$('#sleep').addEventListener('click', () => {
+  const on = !$('#sleep').classList.contains('on');
+  set('sleep_minutes', on ? 5 : 0);
+  set('discard_minutes', on ? 60 : 0);
+});
+$('#default').onclick = () => { send({ c: 'makeDefault' }); go(cur + 1); };
+$('#finish').onclick = () => send({ c: 'finish' });
+$('#pick').onclick = () => send({ c: 'importPick' });
+document.querySelectorAll('[data-kind]').forEach((c) => c.addEventListener('click', () => c.classList.toggle('on')));
+
+function renderSources() {
+  const el = $('#sources');
+  if (!sources.length) { el.innerHTML = '<div class="empty">No other browsers found on this PC.</div>'; return; }
+  if (!chosen || !sources.some((s) => s.id === chosen)) chosen = sources[0].id;
+  el.innerHTML = sources.map((s) => {
+    const meta = [s.bookmarks ? 'bookmarks' : '', s.history ? 'history' : '', s.extensions ? s.extensions + ' extensions' : ''].filter(Boolean).join(' · ');
+    return '<div class="row' + (s.id === chosen ? ' on' : '') + '" data-src="' + esc(s.id) + '"><span class="radio"></span>' +
+      '<div class="avatar">' + esc(s.browser[0]) + '</div><div class="grow"><div class="label">' + esc(s.browser) + '</div>' +
+      '<div class="src-meta">' + esc(s.profile) + (meta ? ' · ' + esc(meta) : '') + '</div></div></div>';
+  }).join('');
+  $('#import-btn').disabled = importing;
+}
+$('#sources').addEventListener('click', (e) => { const r = e.target.closest('[data-src]'); if (r) { chosen = r.dataset.src; renderSources(); } });
+$('#import-btn').onclick = () => {
+  if (!chosen || importing) return;
+  importing = true;
+  $('#import-btn').disabled = true;
+  $('#import-result').textContent = 'Importing…';
+  const msg = { c: 'importRun', id: chosen };
+  document.querySelectorAll('[data-kind]').forEach((c) => { msg[c.dataset.kind] = c.classList.contains('on'); });
+  send(msg);
+};
+
+function render() {
+  document.querySelectorAll('[data-theme-v]').forEach((b) => b.classList.toggle('on', b.dataset.themeV === S.theme));
+  $('#engines').innerHTML = (info.engines || []).map((e) =>
+    '<div class="row' + (e.id === S.search ? ' on' : '') + '" data-engine="' + esc(e.id) + '"><span class="radio"></span><div class="grow label">' + esc(e.name) + '</div></div>').join('');
+  document.querySelectorAll('.switch[data-key]').forEach((sw) => sw.classList.toggle('on', !!S[sw.dataset.key]));
+  document.querySelectorAll('.seg[data-key]').forEach((seg) => seg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', S[seg.dataset.key] === b.dataset.v)));
+  $('#sleep').classList.toggle('on', S.sleep_minutes > 0);
+}
+const fmt = (n) => Number(n).toLocaleString();
+onMessage((m) => {
+  if (m.t === 'settings') { S = m.settings || {}; info = m; render(); }
+  else if (m.t === 'sources') { sources = m.sources || []; renderSources(); }
+  else if (m.t === 'imported') {
+    importing = false;
+    $('#import-btn').disabled = false;
+    let text = 'Imported ' + fmt(m.bookmarks) + ' bookmarks and ' + fmt(m.history) + ' history entries';
+    if (m.extensions) text += ', adding ' + m.extensions + ' extensions…';
+    if (m.errors && m.errors.length) text += ' — ' + m.errors.join('; ');
+    $('#import-result').textContent = text;
+  } else if (m.t === 'extProgress') {
+    if (m.total) $('#import-result').textContent = 'Adding extensions… ' + (m.total - m.left + 1) + ' of ' + m.total;
+    else if (!importing && $('#import-result').textContent.startsWith('Adding')) $('#import-result').textContent = 'All done — your extensions are installed.';
+  }
+});
+send({ c: 'getSettings' });
+go(location.hash === '#import' ? steps.findIndex((s) => s.dataset.step === 'import') : 0);
+</script>
+</body>
+</html>

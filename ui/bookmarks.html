@@ -1,0 +1,139 @@
+<!doctype html>
+<html data-theme="">
+<head>
+<meta charset="utf-8">
+<title>Bookmarks</title>
+<style>
+/*COMMON_CSS*/
+#list.card { padding: 6px; flex: 1; min-width: 0; }
+.cols { display: flex; gap: 18px; align-items: flex-start; }
+#folders { width: 210px; flex: none; position: sticky; top: 20px; display: flex; flex-direction: column; gap: 2px; }
+#folders button { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border: none; border-radius: 10px;
+  background: transparent; color: var(--text-2); font-weight: 550; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#folders button:hover { background: var(--hover); color: var(--text); }
+#folders button.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+#folders .n { margin-left: auto; color: var(--text-3); font-size: 11px; font-weight: 500; }
+@media (max-width: 720px) { #folders { display: none; } }
+.list-item .avatar { width: 32px; height: 32px; }
+.edit { display: flex; gap: 8px; padding: 8px; align-items: center; }
+.edit .field { flex: 1; height: 34px; }
+#add-form { display: none; gap: 8px; margin-bottom: 14px; }
+#add-form.show { display: flex; }
+#add-form .field { flex: 1; }
+</style>
+</head>
+<body class="page">
+<main>
+  <h1>Bookmarks</h1>
+  <div class="muted">Press <b>Ctrl+D</b> or the star in the address bar to save a page.</div>
+  <div class="toolbar-row">
+    <div class="search-wrap"><span data-icon="search"></span><input id="q" class="field search" placeholder="Search bookmarks" autocomplete="off" spellcheck="false"></div>
+    <button class="btn" id="add" data-icon="plus">Add</button>
+    <button class="btn" id="import" data-icon="upload" title="Import an HTML bookmarks file exported from Chrome, Edge, Firefox or Safari">Import</button>
+    <button class="btn" id="export" data-icon="download">Export</button>
+    <input type="file" id="file" accept=".html,.htm" hidden>
+  </div>
+  <form id="add-form" autocomplete="off">
+    <input class="field" id="add-title" placeholder="Name">
+    <input class="field" id="add-url" placeholder="Address" spellcheck="false">
+    <button class="btn primary">Save</button>
+  </form>
+  <div class="cols"><div id="folders"></div><div id="list" class="card"></div></div>
+</main>
+<script>
+/*COMMON_JS*/
+const list = document.getElementById('list'), q = document.getElementById('q');
+let items = [], editing = null, folder = '';
+const folderOf = (b) => b.folder || 'Bookmarks bar';
+function renderFolders() {
+  const counts = new Map();
+  for (const b of items) {
+    const parts = folderOf(b).split(' / ');
+    for (let i = 1; i <= parts.length; i++) {
+      const f = parts.slice(0, i).join(' / ');
+      counts.set(f, (counts.get(f) || 0) + 1);
+    }
+  }
+  const names = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+  const btn = (f, label, depth, n) => '<button class="' + (f === folder ? 'on' : '') + '" data-f="' + esc(f) + '" style="padding-left:' + (10 + depth * 14) + 'px">' +
+    icon(f ? 'folder' : 'star', 15) + '<span>' + esc(label) + '</span><span class="n">' + n + '</span></button>';
+  document.getElementById('folders').innerHTML = btn('', 'All bookmarks', 0, items.length) +
+    names.map((f) => { const parts = f.split(' / '); return btn(f, parts[parts.length - 1], parts.length - 1, counts.get(f)); }).join('');
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('#folders [data-f]');
+  if (b) { folder = b.dataset.f; renderFolders(); render(); }
+});
+
+function render() {
+  const query = q.value.trim().toLowerCase();
+  const shown = items.filter((b) => (!folder || folderOf(b) === folder || folderOf(b).startsWith(folder + ' / ')) &&
+    (!query || (b.title + ' ' + b.url).toLowerCase().includes(query)));
+  if (!shown.length) { list.innerHTML = '<div class="empty">' + (query ? 'No matches' : 'No bookmarks yet') + '</div>'; return; }
+  list.innerHTML = shown.map((b) => {
+    if (editing === b.url) {
+      return '<div class="edit" data-url="' + esc(b.url) + '"><input class="field" data-f="title" value="' + esc(b.title) + '">' +
+        '<input class="field" data-f="url" value="' + esc(b.url) + '" spellcheck="false"><button class="btn primary" data-save>Save</button><button class="btn ghost" data-cancel>Cancel</button></div>';
+    }
+    return '<a class="list-item" href="' + esc(b.url) + '" data-url="' + esc(b.url) + '">' + avatar(b.url, b.title, b.icon) +
+      '<div class="grow"><div class="title">' + esc(b.title || b.url) + '</div><div class="sub">' + (b.folder ? esc(b.folder) + ' · ' : '') + esc(b.url) + '</div></div>' +
+      '<div class="actions"><button class="icon-btn" data-edit title="Edit">' + icon('edit', 15) + '</button>' +
+      '<button class="icon-btn" data-del title="Delete">' + icon('trash', 15) + '</button></div></a>';
+  }).join('');
+}
+list.addEventListener('click', (e) => {
+  const row = e.target.closest('[data-url]');
+  if (!row) return;
+  const url = row.dataset.url;
+  if (e.target.closest('[data-del]')) { e.preventDefault(); send({ c: 'bookmarkDelete', url }); toast('Bookmark removed'); }
+  else if (e.target.closest('[data-edit]')) { e.preventDefault(); editing = url; render(); }
+  else if (e.target.closest('[data-cancel]')) { editing = null; render(); }
+  else if (e.target.closest('[data-save]')) {
+    const title = row.querySelector('[data-f=title]').value, newUrl = row.querySelector('[data-f=url]').value;
+    editing = null;
+    send({ c: 'bookmarkUpdate', url, title, newUrl });
+  }
+});
+q.addEventListener('input', render);
+document.getElementById('add').onclick = () => {
+  const f = document.getElementById('add-form');
+  f.classList.toggle('show');
+  if (f.classList.contains('show')) document.getElementById('add-title').focus();
+};
+document.getElementById('add-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const url = document.getElementById('add-url').value.trim();
+  if (!url) return;
+  send({ c: 'bookmarkAdd', url, title: document.getElementById('add-title').value.trim() });
+  e.target.reset();
+  e.target.classList.remove('show');
+});
+// Import the standard "Netscape bookmark file" format every browser exports.
+const file = document.getElementById('file');
+document.getElementById('import').onclick = () => file.click();
+file.onchange = async () => {
+  const f = file.files[0];
+  if (!f) return;
+  const doc = new DOMParser().parseFromString(await f.text(), 'text/html');
+  const batch = [];
+  for (const a of doc.querySelectorAll('a[href]')) {
+    const href = a.getAttribute('href');
+    if (/^https?:|^file:/i.test(href)) batch.push({ url: href, title: a.textContent.trim() });
+  }
+  file.value = '';
+  send({ c: 'bookmarkImport', items: batch });
+  toast('Imported ' + batch.length + ' bookmarks');
+};
+document.getElementById('export').onclick = () => {
+  const lines = items.map((b) => '    <DT><A HREF="' + esc(b.url) + '" ADD_DATE="' + Math.floor(b.ts / 1000) + '">' + esc(b.title || b.url) + '</A>');
+  const html = '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n' + lines.join('\n') + '\n</DL><p>\n';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+  a.download = 'searchable-bookmarks.html';
+  a.click();
+};
+onMessage((m) => { if (m.t === 'bookmarks') { items = m.items || []; renderFolders(); render(); } });
+send({ c: 'bookmarks' });
+</script>
+</body>
+</html>

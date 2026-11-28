@@ -1,0 +1,431 @@
+<!doctype html>
+<html data-theme="">
+<head>
+<meta charset="utf-8">
+<style>
+/*COMMON_CSS*/
+html, body { background: var(--surface); overflow: hidden; }
+#root { padding: 6px; width: 260px; }
+#root:empty { padding: 0; }
+.mi {
+  display: flex; align-items: center; gap: 11px; height: 32px; padding: 0 10px;
+  border-radius: 8px; color: var(--text); white-space: nowrap;
+}
+.mi:hover { background: var(--hover); }
+.mi:active { background: var(--press); }
+.mi .i { color: var(--text-2); }
+.mi img.ico { width: 16px; height: 16px; border-radius: 4px; flex: none; }
+.mi .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mi .kbd { color: var(--text-3); font-size: 11.5px; }
+.mi.disabled { opacity: .38; pointer-events: none; }
+.sep { height: 1px; background: var(--line); margin: 5px 10px; }
+.note { padding: 9px 10px; color: var(--text-3); }
+.zoom { display: flex; align-items: center; gap: 4px; height: 38px; padding: 0 4px 0 10px; }
+.zoom .i { color: var(--text-2); margin-right: 7px; }
+.zoom .label { flex: 1; }
+.zbtn {
+  width: 28px; height: 28px; border: none; border-radius: 50%; padding: 0;
+  background: var(--surface-2); color: var(--text); display: flex; align-items: center; justify-content: center;
+}
+.zbtn:hover { background: var(--press); }
+.zval {
+  min-width: 52px; height: 28px; border: none; border-radius: 999px; background: transparent;
+  font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.zval:hover { background: var(--hover); }
+.segrow { padding: 4px 4px 6px; }
+.segrow .seg { display: flex; width: 100%; }
+.segrow .seg button { flex: 1; height: 26px; padding: 0 8px; font-size: 12px; }
+.ahead { display: flex; align-items: center; gap: 14px; padding: 12px 12px 10px; }
+.ahead .an { font-size: 15px; }
+.abtns { display: flex; gap: 8px; padding: 2px 12px 10px; }
+.abtns .btn { height: 30px; padding: 0 12px; font-size: 12.5px; flex: 1; }
+.alabel { padding: 6px 12px 4px; font-size: 11.5px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: .05em; }
+.acct .icon-btn { width: 28px; height: 28px; opacity: 0; transition: opacity .12s; }
+.acct:hover .icon-btn { opacity: 1; }
+.ghost { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 14px; border-radius: 10px; font-weight: 550; white-space: nowrap; overflow: hidden; }
+.ghost img { width: 16px; height: 16px; flex: none; }
+.ghost span { overflow: hidden; text-overflow: ellipsis; }
+.dlhead { display: flex; align-items: center; justify-content: space-between; padding: 6px 6px 6px 10px; }
+.dlhead .t { font-size: 14px; font-weight: 650; }
+.dlhead .icon-btn { width: 30px; height: 30px; }
+.dllist { max-height: 380px; overflow-y: auto; margin: 0 -2px; padding: 0 2px; }
+.dl { display: flex; align-items: center; gap: 11px; padding: 8px 8px 8px 10px; border-radius: 10px; min-width: 0; }
+.dl:hover { background: var(--hover); }
+.dl .fic { width: 34px; height: 34px; flex: none; border-radius: 9px; background: var(--surface-2); display: flex; align-items: center; justify-content: center;
+  font-size: 9.5px; font-weight: 750; letter-spacing: .02em; color: var(--text-2); text-transform: uppercase; overflow: hidden; }
+.dl .grow { flex: 1; min-width: 0; }
+.dl .dn { font-weight: 560; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dl.gone .dn { text-decoration: line-through; color: var(--text-3); }
+.dl .ds { font-size: 11.5px; color: var(--text-3); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dl .pb { height: 3px; border-radius: 3px; background: var(--surface-2); margin-top: 6px; overflow: hidden; }
+.dl .pb i { display: block; height: 100%; background: var(--text); border-radius: 3px; transition: width .25s; }
+.dl .pb.ind i { width: 30% !important; animation: dlind 1.1s ease-in-out infinite; }
+@keyframes dlind { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+.dl .acts { display: flex; gap: 2px; flex: none; opacity: .0; transition: opacity .12s; }
+.dl:hover .acts, .dl.live .acts { opacity: 1; }
+.dl .icon-btn { width: 28px; height: 28px; }
+.dlfoot { display: flex; gap: 6px; padding: 6px 4px 2px; }
+.dlfoot .btn { flex: 1; height: 30px; font-size: 12.5px; }
+.dlempty { padding: 26px 10px 28px; text-align: center; color: var(--text-3); }
+.dlempty .i { width: 26px; height: 26px; margin-bottom: 8px; color: var(--text-3); }
+.pbox { padding: 12px 12px 10px; }
+.pbox .pt { display: flex; align-items: center; gap: 9px; font-size: 14.5px; font-weight: 650; margin: 2px 2px 8px; overflow-wrap: anywhere; }
+.pbox .pt .i { flex: none; color: var(--text-2); }
+.pbox .px { color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; margin: 0 2px 4px; line-height: 1.45; user-select: text; }
+.pbox .pl { display: flex; align-items: center; gap: 10px; padding: 8px 10px; margin: 2px 0 4px; border-radius: 10px; background: var(--surface-2); font-weight: 550; }
+.pbox .field { width: 100%; height: 34px; margin-top: 8px; }
+.pbox .bb { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.pbox .btn { height: 32px; min-width: 84px; justify-content: center; }
+.findbar { display: flex; align-items: center; gap: 4px; padding: 6px 6px 6px 8px; }
+.findbar .field { flex: 1; min-width: 0; height: 32px; border-radius: 9px; }
+.findbar .cnt { flex: none; min-width: 52px; text-align: center; font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.findbar .cnt.none { color: #e5484d; }
+.findbar .icon-btn { width: 30px; height: 30px; flex: none; }
+#root.findmode, #root.boxmode { padding: 0; }
+.pbox .pr { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 10px 12px; margin: 6px 2px 2px; }
+.pbox .pr label { color: var(--text-2); font-size: 12.5px; }
+.pbox .pr .field { margin: 0; height: 32px; }
+.pbox .pr .seg { display: flex; }
+.pbox .pr .seg button { flex: 1; height: 30px; }
+.pbox .chk { display: flex; align-items: center; gap: 9px; margin: 10px 2px 0; color: var(--text-2); font-size: 12.5px; }
+.pbox .chk input { width: 16px; height: 16px; accent-color: var(--text); }
+#root.tipmode { padding: 0; width: max-content !important; max-width: 340px; }
+.tip { padding: 6px 11px; font-size: 12px; line-height: 1.35; white-space: pre-line; overflow-wrap: anywhere; color: var(--text); }
+@keyframes tipIn { from { opacity: 0; } to { opacity: 1; } }
+#root.tipmode.anim { animation: tipIn .1s ease-out; }
+.acct { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 10px; }
+.acct[data-id]:not([data-id=""]):hover { background: var(--hover); }
+.acct .pic { width: 34px; height: 34px; border-radius: 50%; overflow: hidden; flex: none; background: var(--surface-2);
+  display: flex; align-items: center; justify-content: center; font-weight: 700; box-shadow: 0 0 0 1.5px var(--line); }
+.acct .pic img { width: 100%; height: 100%; object-fit: cover; }
+.acct .grow, .ahead .grow { flex: 1; min-width: 0; }
+.an { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ae { color: var(--text-3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.acct.cur .pic { width: 40px; height: 40px; }
+@keyframes popIn { from { opacity: 0; transform: translateY(-5px) scale(.985); } to { opacity: 1; transform: none; } }
+#root.anim { animation: popIn .14s cubic-bezier(.2,.8,.3,1); transform-origin: top center; }
+.mi, .sg, .acct { transition: background .1s; }
+@keyframes miIn { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+#root.anim > .mi, #root.anim > .sg, #root.anim > .acct, #root.anim .dl { animation: miIn .2s cubic-bezier(.2,.8,.3,1) backwards; }
+#root.anim > :nth-child(2) { animation-delay: .012s; } #root.anim > :nth-child(3) { animation-delay: .024s; }
+#root.anim > :nth-child(4) { animation-delay: .036s; } #root.anim > :nth-child(5) { animation-delay: .048s; }
+#root.anim > :nth-child(6) { animation-delay: .06s; } #root.anim > :nth-child(7) { animation-delay: .07s; }
+#root.anim > :nth-child(n+8) { animation-delay: .08s; }
+.mi:active { transform: scale(.985); }
+.mi .i { transition: transform .15s cubic-bezier(.3,.7,.4,1.4); }
+.mi:hover .i { transform: translateX(1px) scale(1.06); }
+.bmbox { padding: 10px 10px 8px; user-select: none; }
+.bmbox .bh { font-size: 15px; font-weight: 650; margin: 2px 2px 12px; display: flex; align-items: center; gap: 8px; }
+.bmbox label { display: block; font-size: 12px; color: var(--text-2); margin: 10px 2px 5px; }
+.bmbox .field { width: 100%; height: 34px; }
+.bmbox .bb { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.bmbox .btn { height: 32px; }
+.sg { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 12px; border-radius: 9px; min-width: 0; }
+.sg.sel { background: var(--hover); }
+.sg .i { color: var(--text-2); }
+.sg .t { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 550; font-size: 13.5px; }
+.sg .d { color: var(--text-3); flex: none; }
+.sg .s { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+/*COMMON_JS*/
+const root = document.getElementById('root');
+const GLOBE = icon('globe', 16);
+let kind = null, items = [], sel = 0, width = 260;
+
+function menuHtml(it) {
+  if (it.type === 'sep') return '<div class="sep"></div>';
+  if (it.type === 'note') return '<div class="note">' + esc(it.label) + '</div>';
+  if (it.type === 'label') return '<div class="alabel">' + esc(it.label) + '</div>';
+  if (it.type === 'acctHeader') {
+    return '<div class="ahead">' + acctAvatar(it, 48) + '<div class="grow"><div class="an">' + esc(it.name || 'Account') + '</div>' +
+      '<div class="ae">' + esc(it.email || 'Not signed in to Google') + '</div></div></div>' +
+      '<div class="abtns">' + (it.email ? '' : '<button class="btn primary" data-id="acctSignIn">Sign in to Google</button>') +
+      '<button class="btn" data-id="acctEdit">' + icon('edit', 14) + 'Customize</button></div><div class="sep"></div>';
+  }
+  if (it.type === 'account') {
+    return '<div class="acct" data-id="' + esc(it.id) + '">' + acctAvatar(it, 32) +
+      '<div class="grow"><div class="an">' + esc(it.name || 'Account') + '</div><div class="ae">' + esc(it.email || 'Not signed in to Google') + '</div></div>' +
+      '<button class="icon-btn" data-id="' + esc(it.tabId) + '" title="Open a new tab as this account">' + icon('plus', 15) + '</button></div>';
+  }
+  if (it.type === 'zoom') {
+    return '<div class="zoom">' + icon('search', 16) + '<span class="label">Zoom</span>' +
+      '<button class="zbtn" data-id="zoomOut" data-keep="1" title="Zoom out (Ctrl+-)">' + icon('minus', 14, 2) + '</button>' +
+      '<button class="zval" data-id="zoomReset" data-keep="1" title="Reset zoom (Ctrl+0)">' + esc(it.value) + '%</button>' +
+      '<button class="zbtn" data-id="zoomIn" data-keep="1" title="Zoom in (Ctrl++)">' + icon('plus', 14, 2) + '</button></div>';
+  }
+  if (it.type === 'seg') {
+    return '<div class="segrow"><div class="seg">' + it.options.map((o) =>
+      '<button class="' + (o[0] === it.value ? 'on' : '') + '" data-id="' + esc(it.id + ':' + o[0]) + '" data-keep="1">' + esc(o[1]) + '</button>'
+    ).join('') + '</div></div>';
+  }
+  const ico = it.img ? '<img class="ico" src="' + esc(it.img) + '" alt="" onerror="this.outerHTML=GLOBE">' : icon(it.icon || 'globe', 16);
+  return '<div class="mi' + (it.disabled ? ' disabled' : '') + '" data-id="' + esc(it.id) + '">' + ico +
+    '<span class="label">' + esc(it.label) + '</span>' + (it.kbd ? '<span class="kbd">' + esc(it.kbd) + '</span>' : '') + '</div>';
+}
+const SG_ICON = { search: 'search', url: 'globe', history: 'clock', bookmark: 'star' };
+function sgHtml(it, i) {
+  return '<div class="sg' + (i === sel ? ' sel' : '') + '" data-i="' + i + '">' + icon(SG_ICON[it.kind] || 'globe', 16) +
+    '<span class="t">' + esc(it.title) + '</span>' + (it.sub ? '<span class="d">—</span><span class="s">' + esc(it.sub) + '</span>' : '') + '</div>';
+}
+let bm = null;
+function bookmarkHtml(b) {
+  const opts = (b.folders || []).map((f) => '<option' + (f === b.folder ? ' selected' : '') + '>' + esc(f) + '</option>').join('');
+  return '<div class="bmbox"><div class="bh">' + icon('starFill', 16) + (b.isNew ? 'Bookmark added' : 'Edit bookmark') + '</div>' +
+    '<label for="bm-name">Name</label><input id="bm-name" class="field" spellcheck="false" value="' + esc(b.title) + '">' +
+    '<label for="bm-folder">Folder</label><div class="select-wrap" style="display:flex"><select id="bm-folder" class="field">' + opts + '</select></div>' +
+    '<div class="bb"><button class="btn ghost" id="bm-remove">Remove</button><button class="btn primary" id="bm-done">Done</button></div></div>';
+}
+function saveBookmark() {
+  send({ c: 'bmSave', url: bm.url, title: document.getElementById('bm-name').value, folder: document.getElementById('bm-folder').value });
+}
+let acct = null, ghost = null, tip = '', dl = [], box = null, findText = '';
+function boxHtml(b) {
+  let h = '<div class="pbox"><div class="pt">' + (b.icon ? icon(b.icon, 17) : '') + '<span>' + esc(b.title || '') + '</span></div>';
+  if (b.text) h += '<div class="px">' + esc(b.text) + '</div>';
+  if (b.line) h += '<div class="pl">' + icon(b.line.icon || 'info', 17) + '<span>' + esc(b.line.text) + '</span></div>';
+  (b.inputs || []).forEach((f) => {
+    h += '<input class="field" data-f="' + esc(f.id) + '" spellcheck="false" autocomplete="off" ' + (f.password ? 'type="password" ' : '') +
+      'placeholder="' + esc(f.placeholder || '') + '" value="' + esc(f.value || '') + '">';
+  });
+  h += '<div class="bb">' + (b.buttons || []).map((x, i) =>
+    '<button class="btn' + (x.primary ? ' primary' : '') + '" data-b="' + i + '">' + esc(x.label) + '</button>').join('') + '</div></div>';
+  return h;
+}
+function boxSend(btn) {
+  const values = {};
+  root.querySelectorAll('[data-f]').forEach((f) => { values[f.dataset.f] = f.value; });
+  values.save = true;
+  send({ c: 'boxBtn', id: btn.id, accept: !!btn.accept, values });
+}
+let pr = null;
+function printHtml(p) {
+  const opts = (p.printers || []).map((n) => '<option value="' + esc(n) + '"' + (n === p.default ? ' selected' : '') + '>' + esc(n) + '</option>').join('');
+  return '<div class="pbox"><div class="pt">' + icon('print', 17) + '<span>Print</span></div>' +
+    '<div class="px" style="margin-bottom:6px">' + esc(p.title || '') + '</div><div class="pr">' +
+    '<label for="p-dest">Destination</label><div class="select-wrap" style="display:flex"><select id="p-dest" class="field">' + opts + '<option value="__pdf">Save as PDF</option></select></div>' +
+    '<label for="p-pages">Pages</label><input id="p-pages" class="field" placeholder="All  (e.g. 1-3, 5)" spellcheck="false">' +
+    '<label for="p-copies">Copies</label><input id="p-copies" class="field" type="number" min="1" max="99" value="1">' +
+    '<label>Layout</label><div class="seg" id="p-lay"><button class="on" data-v="0">Portrait</button><button data-v="1">Landscape</button></div>' +
+    '<label>Color</label><div class="seg" id="p-col"><button class="on" data-v="1">Color</button><button data-v="0">Black &amp; white</button></div></div>' +
+    '<label class="chk"><input type="checkbox" id="p-head">Headers and footers</label>' +
+    '<label class="chk"><input type="checkbox" id="p-bg">Background graphics</label>' +
+    '<div class="bb"><button class="btn" id="p-cancel">Cancel</button><button class="btn primary" id="p-go">Print</button></div></div>';
+}
+function printSend() {
+  const v = (id) => document.getElementById(id);
+  const dest = v('p-dest').value;
+  send({ c: 'printGo', pdf: dest === '__pdf', printer: dest === '__pdf' ? '' : dest, pages: v('p-pages').value,
+    copies: Math.max(1, Math.min(99, parseInt(v('p-copies').value, 10) || 1)),
+    landscape: v('p-lay').querySelector('.on').dataset.v === '1', color: v('p-col').querySelector('.on').dataset.v === '1',
+    headers: v('p-head').checked, backgrounds: v('p-bg').checked });
+}
+function findHtml() {
+  return '<div class="findbar"><input class="field" id="fq" spellcheck="false" autocomplete="off" placeholder="Find on page" value="' + esc(findText) + '">' +
+    '<span class="cnt" id="fc"></span>' +
+    '<button class="icon-btn" id="fp" title="Previous (Shift+Enter)">' + icon('back', 15).replace('<svg', '<svg style="transform:rotate(90deg)"') + '</button>' +
+    '<button class="icon-btn" id="fn" title="Next (Enter)">' + icon('back', 15).replace('<svg', '<svg style="transform:rotate(-90deg)"') + '</button>' +
+    '<button class="icon-btn" id="fx" title="Close (Esc)">' + icon('close', 15) + '</button></div>';
+}
+function fmtSize(n) {
+  if (!(n > 0)) return '';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)) + ' ' + u[i];
+}
+function fmtEta(s) {
+  if (s < 0) return '';
+  if (s < 60) return s + ' s left';
+  if (s < 3600) return Math.round(s / 60) + ' min left';
+  return Math.round(s / 3600) + ' h left';
+}
+function dlHtml(d) {
+  const ext = d.name.includes('.') ? (d.name.split('.').pop() || '').slice(0, 4) : '';
+  const live = d.state === 'progress' || d.state === 'paused';
+  let status;
+  if (d.state === 'progress') status = (d.total > 0 ? fmtSize(d.received) + ' of ' + fmtSize(d.total) : fmtSize(d.received)) + (d.eta >= 0 ? ' \u00b7 ' + fmtEta(d.eta) : '');
+  else if (d.state === 'paused') status = 'Paused \u00b7 ' + fmtSize(d.received) + (d.total > 0 ? ' of ' + fmtSize(d.total) : '');
+  else if (d.state === 'done') status = d.exists ? (fmtSize(d.total) || 'Done') + (d.host ? ' \u00b7 ' + d.host : '') : 'Deleted';
+  else if (d.state === 'cancelled') status = 'Cancelled';
+  else status = 'Failed';
+  const pct = d.total > 0 ? Math.min(100, Math.round(d.received * 100 / d.total)) : 0;
+  const btn = (id, ic, t) => '<button class="icon-btn" data-id="' + id + ':' + d.id + '" data-keep="1" title="' + t + '">' + icon(ic, 15) + '</button>';
+  let acts = '';
+  if (d.state === 'progress') acts = btn('dlpause', 'stop', 'Pause') + btn('dlcancel', 'close', 'Cancel');
+  else if (d.state === 'paused') acts = btn('dlresume', 'download', 'Resume') + btn('dlcancel', 'close', 'Cancel');
+  else if (d.state === 'done' && d.exists) acts = btn('dlshow', 'folder', 'Show in folder') + btn('dlremove', 'close', 'Remove from list');
+  else if (d.state === 'failed' || d.state === 'cancelled') acts = btn('dlretry', 'reload', 'Try again') + btn('dlremove', 'close', 'Remove from list');
+  else acts = btn('dlremove', 'close', 'Remove from list');
+  return '<div class="dl' + (live ? ' live' : '') + (d.state === 'done' && !d.exists ? ' gone' : '') + '"' + (d.state === 'done' && d.exists ? ' data-id="dlopen:' + d.id + '" title="Open"' : '') + '>' +
+    '<div class="fic">' + (ext ? esc(ext) : icon('download', 16)) + '</div><div class="grow"><div class="dn">' + esc(d.name) + '</div><div class="ds">' + esc(status) + '</div>' +
+    (live ? '<div class="pb' + (d.total > 0 ? '' : ' ind') + '"><i style="width:' + pct + '%"></i></div>' : '') + '</div><div class="acts">' + acts + '</div></div>';
+}
+function downloadsHtml() {
+  const head = '<div class="dlhead"><span class="t">Downloads</span><button class="icon-btn" data-id="dlfolder" title="Open Downloads folder">' + icon('folder', 16) + '</button></div>';
+  if (!dl.length) return head + '<div class="dlempty">' + icon('download', 26) + '<div>Files you download appear here</div></div>';
+  const done = dl.some((d) => d.state !== 'progress' && d.state !== 'paused');
+  return head + '<div class="dllist">' + dl.map(dlHtml).join('') + '</div>' +
+    (done ? '<div class="sep"></div><div class="dlfoot"><button class="btn" data-id="dlclear" data-keep="1">Clear list</button></div>' : '');
+}
+function acctEditHtml(a) {
+  const sw = (a.palette || []).map((c) => '<button class="' + (c === a.color ? 'on' : '') + '" data-c="' + esc(c) + '" style="background:' + esc(c) + '" title="' + esc(c) + '"></button>').join('');
+  return '<div class="bmbox"><div class="bh">' + acctAvatar(a, 26) + 'Customize account</div>' +
+    '<label for="ac-name">Name</label><input id="ac-name" class="field" spellcheck="false" value="' + esc(a.name) + '">' +
+    '<label>Color</label><div class="swatches" id="ac-sw">' + sw + '</div>' +
+    '<div class="faint small" style="margin:12px 2px 0">Set a picture in Settings › Accounts.</div>' +
+    '<div class="bb"><button class="btn ghost" id="ac-cancel">Cancel</button><button class="btn primary" id="ac-save">Save</button></div></div>';
+}
+function ghostHtml(g) {
+  return '<div class="ghost">' + (g.favicon ? '<img src="' + esc(g.favicon) + '" alt="" onerror="this.outerHTML=GLOBE">' : GLOBE) + '<span>' + esc(g.title || 'Tab') + '</span></div>';
+}
+function render(animate) {
+  root.style.width = width + 'px';
+  root.classList.toggle('tipmode', kind === 'tip');
+  if (kind === 'tip') {
+    root.innerHTML = '<div class="tip">' + esc(tip) + '</div>';
+    if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
+    const r = root.getBoundingClientRect();
+    send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
+    return;
+  }
+  root.classList.toggle('boxmode', kind === 'box' || kind === 'print');
+  if (kind === 'print') {
+    root.innerHTML = printHtml(pr);
+    if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
+    const g = (id) => document.getElementById(id);
+    ['p-lay', 'p-col'].forEach((id) => g(id).onclick = (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      g(id).querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+    });
+    const sync = () => { g('p-go').textContent = g('p-dest').value === '__pdf' ? 'Save' : 'Print'; };
+    g('p-dest').onchange = sync; sync();
+    g('p-go').onclick = printSend;
+    g('p-cancel').onclick = () => send({ c: 'hide' });
+    setTimeout(() => g('p-go').focus(), 30);
+    root.onkeydown = (e) => {
+      if (e.key === 'Enter' && e.target.tagName !== 'SELECT') { e.preventDefault(); printSend(); }
+      else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
+    };
+    const r = root.getBoundingClientRect();
+    send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
+    return;
+  }
+  root.classList.toggle('findmode', kind === 'find');
+  if (kind === 'box' || kind === 'find') {
+    root.innerHTML = kind === 'box' ? boxHtml(box) : findHtml();
+    if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
+    if (kind === 'box') {
+      const btns = box.buttons || [];
+      root.querySelectorAll('[data-b]').forEach((b) => { b.onclick = () => boxSend(btns[+b.dataset.b]); });
+      const first = root.querySelector('[data-f]') || root.querySelector('.btn.primary');
+      setTimeout(() => { if (first) { first.focus(); if (first.select) first.select(); } }, 30);
+      root.onkeydown = (e) => {
+        if (e.key === 'Enter' && !(e.target.tagName === 'BUTTON')) { e.preventDefault(); const p = btns.find((x) => x.primary) || btns[0]; if (p) boxSend(p); }
+        else if (e.key === 'Escape') { e.preventDefault(); const c = btns.find((x) => !x.accept) || btns[0]; if (c) boxSend(c); }
+      };
+    } else {
+      const q = document.getElementById('fq');
+      setTimeout(() => { q.focus(); q.select(); }, 30);
+      q.oninput = () => { findText = q.value; send({ c: 'findText', text: q.value }); };
+      document.getElementById('fn').onclick = () => send({ c: 'findNext' });
+      document.getElementById('fp').onclick = () => send({ c: 'findPrev' });
+      document.getElementById('fx').onclick = () => send({ c: 'findClose' });
+      root.onkeydown = (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); send({ c: e.shiftKey ? 'findPrev' : 'findNext' }); }
+        else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'findClose' }); }
+      };
+    }
+    const r = root.getBoundingClientRect();
+    send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
+    return;
+  }
+  if (kind === 'downloads') {
+    const scroll = root.querySelector('.dllist') ? root.querySelector('.dllist').scrollTop : 0;
+    root.innerHTML = downloadsHtml();
+    if (root.querySelector('.dllist')) root.querySelector('.dllist').scrollTop = scroll;
+    if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
+    root.onkeydown = null;
+    const r = root.getBoundingClientRect();
+    send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
+    return;
+  }
+  root.innerHTML = kind === 'bookmark' ? bookmarkHtml(bm) : kind === 'acctEdit' ? acctEditHtml(acct) : kind === 'ghost' ? ghostHtml(ghost)
+    : kind === 'suggest' ? items.map(sgHtml).join('') : items.map(menuHtml).join('');
+  if (kind === 'acctEdit') {
+    let color = acct.color;
+    const n = document.getElementById('ac-name');
+    setTimeout(() => { n.focus(); n.select(); }, 30);
+    document.getElementById('ac-sw').onclick = (e) => {
+      const b = e.target.closest('[data-c]');
+      if (!b) return;
+      color = b.dataset.c;
+      document.querySelectorAll('#ac-sw button').forEach((x) => x.classList.toggle('on', x === b));
+    };
+    const save = () => send({ c: 'acctSave', id: acct.id, name: n.value, color });
+    document.getElementById('ac-save').onclick = save;
+    document.getElementById('ac-cancel').onclick = () => send({ c: 'hide' });
+    root.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
+    };
+  }
+  if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
+  if (kind === 'bookmark') {
+    const n = document.getElementById('bm-name');
+    setTimeout(() => { n.focus(); n.select(); }, 30);
+    document.getElementById('bm-done').onclick = saveBookmark;
+    document.getElementById('bm-remove').onclick = () => send({ c: 'bmRemove', url: bm.url });
+    root.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveBookmark(); }
+      else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
+    };
+  } else {
+    root.onkeydown = null;
+  }
+  const r = root.getBoundingClientRect();
+  send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
+}
+function markSel() {
+  root.querySelectorAll('.sg').forEach((el, i) => el.classList.toggle('sel', i === sel));
+}
+root.addEventListener('mousedown', (e) => { if (!['bookmark', 'acctEdit', 'box', 'find', 'print'].includes(kind)) e.preventDefault(); });
+root.addEventListener('click', (e) => {
+  const s = e.target.closest('[data-i]');
+  if (s) { send({ c: 'suggestPick', i: +s.dataset.i }); return; }
+  const b = e.target.closest('[data-id]');
+  if (b && b.dataset.id) send({ c: 'pick', id: b.dataset.id, keep: !!b.dataset.keep });
+});
+root.addEventListener('mousemove', (e) => {
+  const s = e.target.closest('[data-i]');
+  if (s && +s.dataset.i !== sel) { sel = +s.dataset.i; markSel(); }
+});
+onMessage((m) => {
+  if (m.t === 'show') {
+    setTheme(m.dark);
+    const again = kind === m.kind && kind === 'suggest';
+    kind = m.kind; items = m.items || []; sel = m.sel || 0; width = m.width || 260; bm = m.bm || null; acct = m.acct || null; ghost = m.ghost || null; tip = m.tip || ''; dl = m.dl || []; box = m.box || null; pr = m.print || null; if (m.find) findText = m.find.text || '';
+    render(!again);
+  } else if (m.t === 'update') {
+    if (m.dl) { if (kind === 'downloads') { dl = m.dl; render(); } }
+    else { items = m.items || []; render(); }
+  } else if (m.t === 'findCount') {
+    const c = document.getElementById('fc');
+    if (c) { c.textContent = findText ? (m.n ? (m.i + '/' + m.n) : '0/0') : ''; c.classList.toggle('none', !!findText && !m.n); }
+  } else if (m.t === 'findFocus') {
+    const q = document.getElementById('fq');
+    if (q) { q.focus(); q.select(); }
+  } else if (m.t === 'sel') {
+    sel = m.i; markSel();
+  } else if (m.t === 'hide') {
+    kind = null; root.innerHTML = '';
+  }
+});
+sendReady();
+</script>
+</body>
+</html>
