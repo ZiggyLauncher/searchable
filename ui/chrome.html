@@ -338,7 +338,7 @@ $('#bar').addEventListener('mousedown', dragZone);
 
 // ---------- Popups (menus / suggestions) ----------
 function openPopup(kind, btn, msg) {
-  if (suppressClick === btn) { suppressClick = null; return; }
+  if (btn && suppressClick === btn) { suppressClick = null; return; }
   popupOpen = kind; openFrom = btn;
   document.querySelectorAll('.nav.open, #acct.open').forEach((b) => b.classList.remove('open'));
   if (btn) btn.classList.add('open');
