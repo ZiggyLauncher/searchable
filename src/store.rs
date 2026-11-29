@@ -155,6 +155,9 @@ pub struct Settings {
     pub glance: bool,
     /// Microsoft SmartScreen checks of sites and downloads (holds uncommon downloads for review).
     pub smartscreen: bool,
+    /// The real Chromium version under the browser engine, as learned from the engine:
+    /// "<engine version> <Chromium version>" (kept so the next start knows it right away).
+    pub engine_chromium: String,
 }
 
 impl Default for Settings {
@@ -178,6 +181,7 @@ impl Default for Settings {
             bookmarks_side: "left".into(),
             glance: true,
             smartscreen: true,
+            engine_chromium: String::new(),
         }
     }
 }

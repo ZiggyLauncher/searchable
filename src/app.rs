@@ -43,7 +43,6 @@ const h=e=>{const a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!
 if(e.button===1||((e.ctrlKey||e.metaKey)&&e.button===0))w.postMessage({hint:'bg'});};
 addEventListener('auxclick',h,true);addEventListener('click',h,true);
 let typed=false;addEventListener('input',e=>{if(typed)return;const t=e.target;if(t&&(t.isContentEditable||/^(TEXTAREA|SELECT)$/.test(t.tagName)||(t.tagName==='INPUT'&&!/^(password|search|checkbox|radio|range|color|button|submit)$/i.test(t.type||'')))){typed=true;w.postMessage({dirty:true});}},true);
-try{window.print=function(){w.postMessage({print:true});};}catch(_){}
 addEventListener('click',e=>{if(!e.altKey||e.ctrlKey||e.shiftKey||e.metaKey||e.button!==0)return;const a=e.target&&e.target.closest&&e.target.closest('a[href]');
 if(!a||!/^https?:/i.test(a.href))return;e.preventDefault();e.stopImmediatePropagation();w.postMessage({glance:a.href});},true);
 const sn=()=>{try{const q=s=>{const e=document.querySelector(s);return e&&(e.content||'').replace(/\s+/g,' ').trim();};
@@ -71,9 +70,15 @@ else if(edge&&/^(Get|Remove)$/.test(t)){wire(b,()=>{let e=b;if(idOf(b.id))return
 new MutationObserver(scan).observe(document,{childList:true,subtree:true});if(document.readyState!=='loading')scan();else document.addEventListener('DOMContentLoaded',scan,{once:true});
 }catch(_){}})();"#;
 
+/// Runs after TAB_JS and STORE_JS have kept their own reference: websites don't see the
+/// engine's `chrome.webview` object (real Chromium browsers have none, and bot checks look for
+/// it). Searchable's own pages and its error pages keep it.
+const HIDE_JS: &str = r#"(()=>{try{const p=location.protocol;if(p==='searchable:'||p==='chrome-error:'||((p==='about:'||p==='data:')&&window.top===window))return;
+const c=window.chrome;if(c&&Object.prototype.hasOwnProperty.call(c,'webview'))delete c.webview;}catch(_){}})();"#;
+
 /// Websites' hover boxes ("title" tooltips) drawn in Searchable's style instead of the native
 /// ones. The attribute is taken off only while the pointer is on the element, then put back.
-const TIP_JS: &str = r#"(()=>{try{if(location.protocol==='searchable:'||window.__sbTip)return;window.__sbTip=1;
+const TIP_JS: &str = r#"(()=>{try{if(location.protocol==='searchable:')return;
 let cur=null,saved=null,timer=0,host=null,box=null,shown=false,lastHide=0,mx=0,my=0;
 const mk=()=>{host=document.createElement('sb-tooltip');host.style.cssText='all:initial;position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
 const sr=host.attachShadow({mode:'closed'});sr.innerHTML='<style>div{position:fixed;left:0;top:0;box-sizing:border-box;max-width:320px;padding:6px 10px;border-radius:9px;font:12px/1.35 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;letter-spacing:normal;text-align:left;white-space:pre-line;overflow-wrap:anywhere;background:#fff;color:#1d1d1f;box-shadow:0 0 0 1px rgba(0,0,0,.1),0 8px 24px rgba(0,0,0,.18);opacity:0;transform:translateY(-3px);transition:opacity .12s,transform .14s cubic-bezier(.2,.8,.3,1)}div.s{opacity:1;transform:none}@media (prefers-color-scheme:dark){div{background:#1c1c1e;color:#f5f5f7;box-shadow:0 0 0 1px rgba(255,255,255,.13),0 8px 24px rgba(0,0,0,.5)}}</style><div></div>';box=sr.lastChild;};
@@ -138,6 +143,10 @@ pub enum Ev {
     AcctInfo(String, String),
     Suspended(u64, u64, bool),
     DownloadStarted(u64, u64, ICoreWebView2DownloadOperation),
+    /// The engine tried to show its own downloads screen (closed already) in this window/tab.
+    EngineDownloads(u64, u64),
+    /// The real Chromium version under the engine ("" if it couldn't be read).
+    ChromiumVersion(String),
     DownloadChanged(u64, bool),
     ContextMenu(u64, u64, ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Deferral),
     StatusText(u64, String),
@@ -664,6 +673,8 @@ pub struct App {
     dirty: HashSet<u64>,
     session_dirty: bool,
     browser_version: String,
+    /// The real Chromium version under the engine is known (or being read).
+    chromium_known: bool,
     exts: Vec<(ICoreWebView2BrowserExtension, ExtEntry)>,
     ext_registry: HashMap<String, String>,
     lists_updated: u64,
@@ -796,6 +807,7 @@ impl App {
             dirty: HashSet::new(),
             session_dirty: false,
             browser_version: String::new(),
+            chromium_known: false,
             exts: Vec::new(),
             ext_registry: store::load_ext_registry(),
             lists_updated: 0,
@@ -1129,6 +1141,35 @@ impl App {
                 }
             }
             Ev::DownloadStarted(win, tab, op) => self.on_download_started(win, tab, op),
+            Ev::ChromiumVersion(v) => {
+                let major = wv::major_version(&self.browser_version);
+                log(&format!("engine chromium version: {v:?}"));
+                if !wv::is_chromium_version(&v, major) || !wv::identity_active() {
+                    return;
+                }
+                let entry = format!("{} {v}", self.browser_version);
+                if self.settings.engine_chromium != entry {
+                    self.settings.engine_chromium = entry;
+                    self.settings.save();
+                }
+                wv::init_identity(&self.browser_version, &v);
+                for view in self.page_views() {
+                    wv::refresh_identity(&view);
+                }
+            }
+            Ev::EngineDownloads(win, tab) => {
+                log("engine downloads screen closed; showing Searchable's");
+                let glance_win = self.glance.as_ref().filter(|g| g.tab.id == tab).map(|g| g.win);
+                let wi = self.find(win, tab).map(|(wi, _)| wi).or_else(|| self.wi(glance_win.unwrap_or(win)));
+                if let Some(wi) = wi {
+                    let fg = unsafe { GetForegroundWindow() } == self.windows[wi].hwnd;
+                    if fg && matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip | PopupKind::Downloads) {
+                        self.ui_post(wi, &json!({"t": "openDownloads", "open": true}));
+                    } else {
+                        self.push_downloads();
+                    }
+                }
+            }
             Ev::DownloadChanged(id, state) => self.on_download_changed(id, state),
             Ev::ContextMenu(win, tab, args, deferral) => self.on_context_menu(win, tab, args, deferral),
             Ev::StatusText(tab, text) => self.on_status_text(tab, text),
@@ -1416,7 +1457,10 @@ impl App {
         self.browser_version = get_str(|p| unsafe { env.BrowserVersionString(p) });
         // Debug builds can skip the identity fix to compare behaviour.
         if !(cfg!(debug_assertions) && std::env::var_os("SEARCHABLE_NO_IDENTITY").is_some()) {
-            wv::init_identity(&self.browser_version);
+            // The real Chromium version, if it was learned before for this engine version.
+            let known = self.settings.engine_chromium.split_once(' ').filter(|(e, _)| *e == self.browser_version).map(|(_, c)| c.to_string());
+            self.chromium_known = known.is_some();
+            wv::init_identity(&self.browser_version, known.as_deref().unwrap_or(""));
         }
         self.env = Some(env);
         for wi in 0..self.windows.len() {
@@ -3419,6 +3463,14 @@ impl App {
                 self.windows[wi].ui_ready = true;
                 self.mark(wi);
                 self.send_bar(wi);
+                // The toolbar keeps the engine's own identity: learn the real Chromium version
+                // from it once (pages report it in their detailed client hints).
+                if !self.chromium_known && wv::identity_active() {
+                    if let Some(ui) = &self.windows[wi].ui {
+                        self.chromium_known = true;
+                        wv::read_chromium_version(&ui.wv, |v| dispatch(Ev::ChromiumVersion(v)));
+                    }
+                }
                 // Prepare the spare new tab once the first page has had time to load.
                 unsafe {
                     SetTimer(Some(self.msg_hwnd), win::TIMER_SPARE, 2500, None);
@@ -5393,10 +5445,6 @@ impl App {
                 self.navigate(wi, id, &url);
                 return;
             }
-            if v["print"] == true && self.windows[wi].active == self.windows[wi].tabs[ti].id {
-                self.show_print(wi);
-                return;
-            }
             if v["dirty"] == true {
                 self.windows[wi].tabs[ti].form_dirty = true;
                 return;
@@ -5708,6 +5756,20 @@ impl App {
         }
     }
 
+    /// Every web page view that exists: tabs, the spare new tab and preloaded page of each
+    /// window, the Glance preview, and closed tabs kept alive for their downloads.
+    fn page_views(&self) -> Vec<ICoreWebView2> {
+        let mut out = Vec::new();
+        for w in &self.windows {
+            for t in w.tabs.iter().chain(w.spare.iter()).chain(w.prerender.iter()) {
+                out.extend(t.view.as_ref().map(|v| v.wv.clone()));
+            }
+        }
+        out.extend(self.glance.as_ref().and_then(|g| g.tab.view.as_ref()).map(|v| v.wv.clone()));
+        out.extend(self.dl_hosts.iter().filter_map(|(_, t)| t.view.as_ref()).map(|v| v.wv.clone()));
+        out
+    }
+
     fn apply_setting(&mut self, key: &str, value: &Value) {
         let s = &mut self.settings;
         match key {
@@ -5776,12 +5838,10 @@ impl App {
             "tracking" => self.apply_profile_theme(),
             "smartscreen" => {
                 let on = self.settings.smartscreen;
-                for w in &self.windows {
-                    for t in w.tabs.iter().chain(w.spare.iter()) {
-                        if let Some(s8) = t.view.as_ref().and_then(|v| unsafe { v.wv.Settings() }.ok()).and_then(|s| s.cast::<ICoreWebView2Settings8>().ok()) {
-                            unsafe {
-                                let _ = s8.SetIsReputationCheckingRequired(on);
-                            }
+                for view in self.page_views() {
+                    if let Some(s8) = unsafe { view.Settings() }.ok().and_then(|s| s.cast::<ICoreWebView2Settings8>().ok()) {
+                        unsafe {
+                            let _ = s8.SetIsReputationCheckingRequired(on);
                         }
                     }
                 }
@@ -5983,9 +6043,8 @@ impl App {
             return;
         }
         self.icon_tried.extend(hosts.iter().cloned());
-        let major = self.browser_version.split('.').next().unwrap_or("158").to_string();
-        let ua = format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36");
-        crate::favicon::spawn_fetch(hosts, ua);
+        let major = wv::major_version(&self.browser_version);
+        crate::favicon::spawn_fetch(hosts, wv::user_agent(if major == 0 { 158 } else { major }));
     }
 
     fn favicon_for(&self, url: &str) -> String {
@@ -6717,6 +6776,7 @@ impl App {
             return;
         }
         let Ok(webview) = (unsafe { ctrl.CoreWebView2() }) else { return };
+        hook_downloads(&webview, win, 0);
         if let Ok(c3) = ctrl.cast::<ICoreWebView2Controller3>() {
             unsafe {
                 let _ = c3.SetShouldDetectMonitorScaleChanges(false);
@@ -6931,6 +6991,16 @@ impl App {
                             let _ = v.wv.CallDevToolsProtocolMethod(&HSTRING::from(m), &HSTRING::from(p), &h);
                         } else if let Ok(w11) = v.wv.cast::<ICoreWebView2_11>() {
                             let _ = w11.CallDevToolsProtocolMethodForSession(&HSTRING::from(sess), &HSTRING::from(m), &HSTRING::from(p), &h);
+                        }
+                    }
+                }
+                return;
+            }
+            if args.iter().any(|a| a == "--enginedownloads") {
+                if let Some(v) = self.windows.len().checked_sub(1).and_then(|wi| self.active_view(wi)) {
+                    if let Ok(w9) = v.wv.cast::<ICoreWebView2_9>() {
+                        unsafe {
+                            let _ = w9.OpenDefaultDownloadDialog();
                         }
                     }
                 }
@@ -7263,6 +7333,45 @@ fn rgb_from_colorref(c: u32) -> u32 {
     ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff)
 }
 
+/// Downloads go to Searchable's own panel, and the engine's own downloads screen never shows:
+/// it is placed far outside the page, and closed the moment the engine opens it anyway (e.g.
+/// when its download protection blocks a file), with Searchable's panel shown instead.
+fn hook_downloads(webview: &ICoreWebView2, win: u64, tab: u64) {
+    unsafe {
+        let mut tok = 0i64;
+        if let Ok(w4) = webview.cast::<ICoreWebView2_4>() {
+            let _ = w4.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let _ = args.SetHandled(true);
+                        if let Ok(op) = args.DownloadOperation() {
+                            dispatch(Ev::DownloadStarted(win, tab, op));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+        }
+        if let Ok(w9) = webview.cast::<ICoreWebView2_9>() {
+            let _ = w9.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
+            let _ = w9.SetDefaultDownloadDialogMargin(POINT { x: -20000, y: -20000 });
+            let _ = w9.add_IsDefaultDownloadDialogOpenChanged(
+                &IsDefaultDownloadDialogOpenChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(s) = sender.and_then(|s| s.cast::<ICoreWebView2_9>().ok()) {
+                        if get_bool(|b| s.IsDefaultDownloadDialogOpen(b)) {
+                            let _ = s.CloseDefaultDownloadDialog();
+                            dispatch(Ev::EngineDownloads(win, tab));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+        }
+    }
+}
+
 /// Settings + handlers shared by the toolbar and popup webviews (trusted internal UI).
 unsafe fn setup_chrome_webview(
     webview: &ICoreWebView2,
@@ -7381,17 +7490,16 @@ fn setup_tab_webview(
         if let Ok(s8) = s.cast::<ICoreWebView2Settings8>() {
             let _ = s8.SetIsReputationCheckingRequired(settings.smartscreen);
         }
-        if let Ok(w9) = webview.cast::<ICoreWebView2_9>() {
-            let _ = w9.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
-        }
+        hook_downloads(webview, win, tid);
         // Internal pages are always served by us; every other request only passes through the app
         // when the ad blocker is on (zero overhead otherwise).
         webview.AddWebResourceRequestedFilter(w!("searchable://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
         if settings.adblock {
             webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
         }
-        let _ = webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(TAB_JS), None);
-        let _ = webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(STORE_JS), None);
+        // One script, so the hiding step always runs after the two that keep a reference.
+        let page_js = format!("{TAB_JS}\n{STORE_JS}\n{HIDE_JS}");
+        let _ = webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(page_js), None);
         let _ = webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(TIP_JS), None);
 
         let mut tok = 0i64;
@@ -7682,21 +7790,6 @@ fn setup_tab_webview(
                     if let Some(args) = args {
                         let d = args.GetDeferral()?;
                         dispatch(Ev::ExternalUri(tid, args, d));
-                    }
-                    Ok(())
-                })),
-                &mut tok,
-            );
-        }
-        if let Ok(w4) = webview.cast::<ICoreWebView2_4>() {
-            // Downloads are shown in Searchable's own panel instead of the engine's flyout.
-            let _ = w4.add_DownloadStarting(
-                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let _ = args.SetHandled(true);
-                        if let Ok(op) = args.DownloadOperation() {
-                            dispatch(Ev::DownloadStarted(win, tid, op));
-                        }
                     }
                     Ok(())
                 })),
