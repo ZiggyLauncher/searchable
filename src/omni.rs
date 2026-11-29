@@ -159,9 +159,13 @@ pub fn rank(history: &History, bookmarks: &Bookmarks, text: &str, use_history: b
                 };
                 if completion.len() > q.len() || completion == q {
                     let url = if completion.contains('/') { top.url.clone() } else {
+                        // Scheme + host + port of the page (e.g. http://localhost:3000/).
                         let scheme = if top.url.starts_with("http://") { "http" } else { "https" };
-                        let host = host_of(&top.url);
-                        format!("{scheme}://{host}/")
+                        let rest = top.url.split_once("://").map(|(_, r)| r).unwrap_or("");
+                        let auth = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+                        let auth = auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth);
+                        let auth = if auth.is_empty() { host_of(&top.url) } else { auth.to_string() };
+                        format!("{scheme}://{auth}/")
                     };
                     out.autocomplete = Some((completion, url));
                 }

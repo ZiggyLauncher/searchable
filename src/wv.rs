@@ -12,7 +12,7 @@ use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
-use crate::util::get_str;
+use crate::util::{get_bool, get_str};
 
 pub fn stream(bytes: &[u8]) -> Option<IStream> {
     unsafe { SHCreateMemStream(Some(bytes)) }
@@ -206,9 +206,19 @@ pub fn respond(
     body: &[u8],
     allow_origin: &str,
 ) {
+    // CORS: the request's own Origin (frames and ports differ from the top page's).
+    let origin = unsafe {
+        args.Request()
+            .and_then(|r| r.Headers())
+            .ok()
+            .filter(|h| get_bool(|b| h.Contains(w!("Origin"), b)))
+            .map(|h| get_str(|p| h.GetHeader(w!("Origin"), p)))
+            .filter(|s| !s.is_empty() && s != "null")
+    };
+    let allow = origin.as_deref().unwrap_or(allow_origin);
     let mut headers = format!("Content-Type: {mime}\r\nCache-Control: no-cache");
-    if !allow_origin.is_empty() {
-        headers.push_str(&format!("\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Credentials: true"));
+    if !allow.is_empty() {
+        headers.push_str(&format!("\r\nAccess-Control-Allow-Origin: {allow}\r\nAccess-Control-Allow-Credentials: true"));
     }
     unsafe {
         let s = stream(body);

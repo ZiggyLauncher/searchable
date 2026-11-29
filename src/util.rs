@@ -151,11 +151,55 @@ fn looks_like_host(host: &str) -> bool {
     tld.len() >= 2 && tld.chars().any(|c| c.is_alphabetic())
 }
 
+/// `C:\x` or `C:/x`.
+fn is_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// A Windows path (drive or network `\\server\share`) as a file:// address: quotes from
+/// "Copy as path" removed, and characters that mean something in addresses escaped.
+pub fn file_url(path: &str) -> String {
+    let p = path.trim().trim_matches('"');
+    let (mut out, rest) = match p.strip_prefix("\\\\") {
+        Some(unc) => (String::from("file://"), unc),
+        None => (String::from("file:///"), p),
+    };
+    for c in rest.chars() {
+        match c {
+            '\\' => out.push('/'),
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            ' ' => out.push_str("%20"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// "node.js", "index.html", "report.pdf": a file name, not a site (these endings are not
+/// top-level domains), so it is searched for.
+fn looks_like_file_name(host: &str) -> bool {
+    const EXT: &[&str] = &[
+        "js", "mjs", "cjs", "ts", "tsx", "jsx", "html", "htm", "css", "scss", "json", "txt", "log", "exe", "dll", "msi", "bat",
+        "cmd", "ps1", "jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "ico", "mp3", "wav", "flac", "mp4", "mkv", "avi", "webm",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "lock",
+        "tar", "gz", "tgz", "rar", "7z", "iso", "apk", "dmg", "jar", "java", "cpp", "hpp", "cs", "rb", "php", "sql",
+    ];
+    host.rsplit('.').next().map(|tld| EXT.contains(&tld)).unwrap_or(false)
+}
+
 /// Turns whatever the user typed into a URL to load.
 pub fn resolve_input(text: &str, engine_id: &str) -> String {
     let t = text.trim();
     if t.is_empty() {
         return NEWTAB_URL.to_string();
+    }
+    // Paths, also in quotes as Explorer's "Copy as path" gives them.
+    let unquoted = t.trim_matches('"');
+    if is_drive_path(unquoted) || (unquoted.starts_with("\\\\") && unquoted.len() > 2) {
+        return file_url(unquoted);
     }
     let lower = t.to_ascii_lowercase();
     if lower.starts_with(INTERNAL_SCHEME) {
@@ -170,18 +214,20 @@ pub fn resolve_input(text: &str, engine_id: &str) -> String {
             return t.to_string();
         }
     }
-    // Windows paths like C:\foo\bar.html
-    if t.len() > 2 && t.as_bytes()[1] == b':' && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/') {
-        return format!("file:///{}", t.replace('\\', "/"));
-    }
     if !t.contains(char::is_whitespace) {
         let host_port = t.split(['/', '?', '#']).next().unwrap_or("");
-        let host = match host_port.rsplit_once(':') {
-            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => h,
-            _ => host_port,
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, true),
+            _ => (host_port, false),
         };
-        if looks_like_host(&host.to_ascii_lowercase()) {
-            let plain = host == "localhost" || host.parse::<std::net::Ipv4Addr>().is_ok();
+        let host = host.to_ascii_lowercase();
+        let bare = !port && host_port.len() == t.len();
+        if looks_like_host(&host) && !(bare && looks_like_file_name(&host)) {
+            // Local servers rarely have certificates.
+            let plain = host == "localhost"
+                || host.ends_with(".localhost")
+                || host.parse::<std::net::Ipv4Addr>().is_ok()
+                || host.starts_with('[');
             return format!("{}{}", if plain { "http://" } else { "https://" }, t);
         }
     }
@@ -279,5 +325,27 @@ pub fn log(s: &str) {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("debug.log")) {
             let _ = writeln!(f, "{} {}", now_ms() % 100_000_000, s);
         }
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    #[test]
+    fn inputs() {
+        assert_eq!(resolve_input("localhost:3000", "google"), "http://localhost:3000");
+        assert_eq!(resolve_input("Localhost:3000", "google"), "http://Localhost:3000");
+        assert_eq!(resolve_input("app.localhost:5173", "google"), "http://app.localhost:5173");
+        assert_eq!(resolve_input("192.168.1.1", "google"), "http://192.168.1.1");
+        assert_eq!(resolve_input("example.com", "google"), "https://example.com");
+        assert_eq!(resolve_input("example.com/a.html", "google"), "https://example.com/a.html");
+        assert!(resolve_input("node.js", "google").contains("search"));
+        assert!(resolve_input("index.html", "google").contains("search"));
+        assert_eq!(resolve_input("readme.md", "google"), "https://readme.md");
+        assert_eq!(resolve_input(r"C:\Docs\C# notes.html", "google"), "file:///C:/Docs/C%23%20notes.html");
+        assert_eq!(resolve_input(r#""C:\a b\x.pdf""#, "google"), "file:///C:/a%20b/x.pdf");
+        assert_eq!(resolve_input(r"\\nas\share\f.txt", "google"), "file://nas/share/f.txt");
+        assert!(resolve_input("\"exact phrase\"", "google").contains("search"));
     }
 }

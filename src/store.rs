@@ -44,6 +44,8 @@ type Producer = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 enum Job {
     Write(String, Producer),
+    /// Deletes a file's `.bak` copy (after the writes queued before it).
+    ForgetBackup(String),
     Flush(Sender<()>),
 }
 
@@ -65,6 +67,7 @@ fn writer_loop(rx: Receiver<Job>) {
             jobs.push(j);
         }
         let mut latest: Vec<(String, Producer)> = Vec::new();
+        let mut forget: Vec<String> = Vec::new();
         let mut flushes = Vec::new();
         for j in jobs {
             match j {
@@ -72,18 +75,23 @@ fn writer_loop(rx: Receiver<Job>) {
                     latest.retain(|(n, _)| *n != name);
                     latest.push((name, f));
                 }
+                Job::ForgetBackup(name) => forget.push(name),
                 Job::Flush(done) => flushes.push(done),
             }
         }
         for (name, produce) in latest {
             let Some(bytes) = produce() else { continue };
             let p = path(&name);
-            if BACKED_UP.contains(&name.as_str()) && p.exists() {
+            // A file whose backup is to be forgotten (cleared data) gets no new backup either.
+            if BACKED_UP.contains(&name.as_str()) && p.exists() && !forget.contains(&name) {
                 let _ = std::fs::copy(&p, backup_path(&name));
             }
             if let Err(e) = write_atomic(&p, &bytes) {
                 log(&format!("could not save {name}: {e}"));
             }
+        }
+        for name in forget {
+            let _ = std::fs::remove_file(backup_path(&name));
         }
         for done in flushes {
             let _ = done.send(());
@@ -95,6 +103,14 @@ fn save<T: Serialize + Send + 'static>(name: &str, value: T) {
     let job = Job::Write(name.to_string(), Box::new(move || serde_json::to_vec(&value).ok()));
     if let Ok(w) = writer().lock() {
         let _ = w.send(job);
+    }
+}
+
+/// Removes a file's backup copy once everything queued before is written (used after the user
+/// clears data, so the old contents don't stay behind in the `.bak`).
+pub fn forget_backup(name: &str) {
+    if let Ok(w) = writer().lock() {
+        let _ = w.send(Job::ForgetBackup(name.to_string()));
     }
 }
 
@@ -137,6 +153,8 @@ pub struct Settings {
     pub bookmarks_side: String,
     /// Alt+click on a link previews it in a floating window (Glance).
     pub glance: bool,
+    /// Microsoft SmartScreen checks of sites and downloads (holds uncommon downloads for review).
+    pub smartscreen: bool,
 }
 
 impl Default for Settings {
@@ -159,6 +177,7 @@ impl Default for Settings {
             tab_site_names: true,
             bookmarks_side: "left".into(),
             glance: true,
+            smartscreen: true,
         }
     }
 }
@@ -449,6 +468,11 @@ pub struct Download {
     /// "progress" | "paused" | "done" | "failed" | "cancelled"
     pub state: String,
     pub ts: u64,
+    /// Why it failed, in words ("Network error"); empty otherwise.
+    pub reason: String,
+    /// From a private window: shown there, never saved.
+    #[serde(skip)]
+    pub private: bool,
 }
 
 pub fn load_downloads() -> Vec<Download> {

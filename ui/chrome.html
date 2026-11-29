@@ -337,20 +337,28 @@ $('#strip').addEventListener('mousedown', dragZone);
 $('#bar').addEventListener('mousedown', dragZone);
 
 // ---------- Popups (menus / suggestions) ----------
+let uiSeq = 0;
 function openPopup(kind, btn, msg) {
   if (btn && suppressClick === btn) { suppressClick = null; return; }
   popupOpen = kind; openFrom = btn;
+  msg.seq = ++uiSeq;
   document.querySelectorAll('.nav.open, #acct.open').forEach((b) => b.classList.remove('open'));
   if (btn) btn.classList.add('open');
   send(msg);
 }
 document.addEventListener('pointerdown', (e) => {
+  suppressClick = null;
   if (!popupOpen) return;
   if (popupOpen === 'suggest' && e.target === url) return;
   const btn = e.target.closest('button');
-  if (btn && btn === openFrom) suppressClick = btn;
+  // Pressing the button that opened the menu closes it (its click must not reopen it).
+  if (btn && btn === openFrom && e.button === 0) suppressClick = btn;
   send({ c: 'popupHide' });
 }, true);
+// Esc closes a menu opened from the toolbar (the address bar handles its own suggestions).
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && popupOpen && popupOpen !== 'suggest') { e.preventDefault(); send({ c: 'popupHide' }); }
+});
 function anchorBelow(el, right) {
   const r = el.getBoundingClientRect();
   return { x: right ? r.right : r.left, y: r.bottom + 6 };
@@ -467,7 +475,8 @@ document.addEventListener('pointermove', (e) => {
   }
   els.forEach((x) => x.classList.toggle('drop', x === target && x !== d.el));
   const t = target && bar[+target.dataset.i];
-  d.before = target ? (t && t.kind === 'url' ? t.url : null) : null;
+  d.before = target && t && t.kind === 'url' ? t.url : null;
+  d.beforeFolder = target && t && t.kind === 'folder' ? t.title : null;
   d.target = target;
 });
 document.addEventListener('pointerup', () => {
@@ -478,7 +487,7 @@ document.addEventListener('pointerup', () => {
   d.list.querySelectorAll('.drop').forEach((x) => x.classList.remove('drop'));
   suppressBmClick = true;
   setTimeout(() => { suppressBmClick = false; }, 0);
-  if (d.target !== d.el && !(d.target && d.target.previousElementSibling === d.el)) send({ c: 'bmMove', url: d.it.url, before: d.before });
+  if (d.target !== d.el && !(d.target && d.target.previousElementSibling === d.el)) send({ c: 'bmMove', url: d.it.url, before: d.before, beforeFolder: d.beforeFolder });
 });
 let suppressBmClick = false;
 $('#sidelist').addEventListener('pointerdown', (e) => bmDown(e, '#sidelist', '.sb', true));
@@ -515,12 +524,19 @@ function fitBar() {
   const chips = [...list.children];
   chips.forEach((c) => c.classList.remove('hidden'));
   more.classList.remove('show');
-  const max = list.clientWidth;
-  let hidden = false;
-  for (const c of chips) {
-    if (c.offsetLeft + c.offsetWidth > max - 2) { c.classList.add('hidden'); hidden = true; }
+  const hide = () => {
+    const max = list.clientWidth;
+    let any = false;
+    for (const c of chips) {
+      if (!c.classList.contains('hidden') && c.offsetLeft + c.offsetWidth > max - 2) { c.classList.add('hidden'); any = true; }
+    }
+    return any;
+  };
+  if (hide()) {
+    // The » button takes room too: measure again with it showing.
+    more.classList.add('show');
+    hide();
   }
-  more.classList.toggle('show', hidden);
 }
 new ResizeObserver(() => fitBar()).observe($('#bmlist'));
 $('#bmlist').addEventListener('click', (e) => {
@@ -620,12 +636,15 @@ function requestSuggest() {
     if (!text.trim()) { if (popupOpen === 'suggest') send({ c: 'popupHide' }); suggestions = []; return; }
     const r = addr.getBoundingClientRect();
     popupOpen = 'suggest'; openFrom = null;
-    send({ c: 'suggest', text, x: r.left, y: r.bottom + 6, w: r.width });
+    send({ c: 'suggest', text, x: r.left, y: r.bottom + 6, w: r.width, noAuto });
   });
 }
+let selMoved = false;
 url.addEventListener('input', (e) => {
   editing = true;
   sel = 0;
+  selMoved = false;
+  suggestions = [];
   typed = url.value;
   // Never autocomplete right after deleting, or when typing in the middle of the text.
   noAuto = !(e.inputType || '').startsWith('insert') || url.selectionEnd !== url.value.length;
@@ -634,7 +653,9 @@ url.addEventListener('input', (e) => {
 url.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
-    const pick = popupOpen === 'suggest' && suggestions[sel] ? suggestions[sel].url : url.value;
+    // Enter opens what the box shows (typed text, or the visible completion); a suggestion only
+    // when it was picked with the arrow keys.
+    const pick = popupOpen === 'suggest' && selMoved && suggestions[sel] ? suggestions[sel].url : url.value;
     if (!pick.trim()) return;
     send({ c: 'nav', text: pick, newTab: e.altKey });
     if (S) drafts.delete(S.active);
@@ -646,6 +667,7 @@ url.addEventListener('keydown', (e) => {
     if (popupOpen === 'suggest' && suggestions.length) {
       const n = suggestions.length;
       sel = (sel + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+      selMoved = true;
       send({ c: 'suggestSel', i: sel });
       warmOrigin(suggestions[sel].url);
     } else if (url.value.trim()) {
@@ -730,7 +752,8 @@ function updateTab(el, t) {
   el.classList.toggle('muted', !!t.muted);
   const title = el.querySelector('.title');
   if (title.textContent !== t.title) title.textContent = t.title;
-  el.title = t.full || t.title;
+  const tipText = t.full || t.title;
+  if (el.dataset.tip !== tipText) el.dataset.tip = tipText;
   setFav(el, t);
   const au = el.querySelector('.audio');
   const ak = t.muted ? 'mute' : 'sound';
@@ -907,6 +930,10 @@ onMessage((m) => {
     case 'star': starClick(); break;
     case 'openDownloads': openDownloads(m.open === true); break;
     case 'popupClosed':
+      // Only the close of what the toolbar opened last counts (an older one may arrive late).
+      if (m.kind === 'suggest') { if (popupOpen === 'suggest') popupOpen = null; break; }
+      if (m.seq && m.seq !== uiSeq) break;
+      if (popupOpen === 'suggest') break;
       popupOpen = null; openFrom = null;
       document.querySelectorAll('.nav.open, #acct.open').forEach((b) => b.classList.remove('open'));
       break;

@@ -117,10 +117,15 @@ pub fn check(url: &str, source_url: &str, rtype: &str) -> Verdict {
         let Some(engine) = s.engine.as_ref() else { return Verdict::Allow };
         let Ok(req) = Request::new(url, source_url, rtype, "get") else { return Verdict::Allow };
         let r = engine.check_network_request(&req);
-        if let Some(d) = r.redirect.as_deref().and_then(decode_data_url) {
-            return Verdict::Redirect(d.0, d.1);
+        if !r.should_block() {
+            // The engine also reports redirect resources for requests it does not block
+            // (redirect-rule filters, exceptions): those must load normally.
+            return Verdict::Allow;
         }
-        if r.should_block() { Verdict::Block } else { Verdict::Allow }
+        match r.redirect.as_deref().and_then(decode_data_url) {
+            Some(d) => Verdict::Redirect(d.0, d.1),
+            None => Verdict::Block,
+        }
     })
 }
 
@@ -136,12 +141,24 @@ pub fn page_script(url: &str) -> Option<String> {
         }
         let engine = s.engine.as_ref()?;
         let res = engine.url_cosmetic_resources(url);
-        let css: Vec<&str> = res.hide_selectors.iter().map(|x| x.as_str()).collect();
+        // One rule per selector: a selector the browser can't parse then only drops itself
+        // (in one combined rule it would disable all hiding on the page). uBlock-only
+        // "procedural" selectors are left out.
+        const PROCEDURAL: &[&str] = &[
+            ":has-text(", ":upward(", ":matches-css", ":matches-path(", ":matches-attr(", ":matches-prop(", ":xpath(",
+            ":remove(", ":style(", ":min-text-length(", ":watch-attr(", ":others(", ":remove-attr(", ":remove-class(", ":-abp-",
+        ];
+        let css: Vec<&str> = res
+            .hide_selectors
+            .iter()
+            .map(|x| x.as_str())
+            .filter(|s| !s.contains(['{', '}']) && !PROCEDURAL.iter().any(|p| s.contains(p)))
+            .collect();
         if css.is_empty() && res.injected_script.is_empty() {
             return None;
         }
         let host = host_of(url);
-        let css_text = if css.is_empty() { String::new() } else { format!("{}{{display:none!important}}", css.join(",")) };
+        let css_text: String = css.iter().map(|s| format!("{s}{{display:none!important}}\n")).collect();
         let css_json = serde_json::to_string(&css_text).unwrap_or_else(|_| "\"\"".into());
         let host_json = serde_json::to_string(&host).unwrap_or_else(|_| "\"\"".into());
         Some(format!(
@@ -186,18 +203,7 @@ fn download_lists() -> Result<Vec<String>, String> {
         match fetch(&agent, url) {
             Ok(text) if text.len() > 200 => {
                 let base = &url[..url.rfind('/').map(|i| i + 1).unwrap_or(url.len())];
-                let mut full = String::with_capacity(text.len());
-                for line in text.lines() {
-                    if let Some(inc) = line.strip_prefix("!#include ") {
-                        if let Ok(t) = fetch(&agent, &format!("{base}{}", inc.trim())) {
-                            full.push_str(&t);
-                            full.push('\n');
-                        }
-                    } else {
-                        full.push_str(line);
-                        full.push('\n');
-                    }
-                }
+                let full = preprocess(&text, &mut |inc| fetch(&agent, &format!("{base}{inc}")).ok().map(|t| preprocess(&t, &mut |_| None)));
                 out.push(full);
             }
             Ok(_) => errors.push(format!("{url}: empty")),
@@ -205,6 +211,127 @@ fn download_lists() -> Result<Vec<String>, String> {
         }
     }
     if out.is_empty() { Err(errors.join("; ")) } else { Ok(out) }
+}
+
+/// Applies a list's `!#if <condition>` / `!#else` / `!#endif` blocks for Searchable (a desktop
+/// Chromium browser using uBlock syntax), and inlines `!#include` files that are in effect.
+fn preprocess(text: &str, include: &mut dyn FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    // Per open !#if: (this branch is active, the enclosing blocks are active).
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let active = |stack: &Vec<(bool, bool)>| stack.last().map(|(a, outer)| *a && *outer).unwrap_or(true);
+    for line in text.lines() {
+        let t = line.trim_start();
+        if let Some(cond) = t.strip_prefix("!#if ") {
+            let outer = active(&stack);
+            stack.push((eval_condition(cond.trim()), outer));
+            continue;
+        }
+        if t.starts_with("!#else") {
+            if let Some(top) = stack.last_mut() {
+                top.0 = !top.0;
+            }
+            continue;
+        }
+        if t.starts_with("!#endif") {
+            stack.pop();
+            continue;
+        }
+        if !active(&stack) {
+            continue;
+        }
+        if let Some(inc) = t.strip_prefix("!#include ") {
+            if let Some(body) = include(inc.trim()) {
+                out.push_str(&body);
+                out.push('\n');
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Evaluates a list condition such as `env_chromium && !env_mobile || (ext_ublock)`.
+fn eval_condition(cond: &str) -> bool {
+    const TRUE: &[&str] = &["env_chromium", "ext_ublock", "cap_user_stylesheet"];
+    let tokens: Vec<String> = {
+        let mut v = Vec::new();
+        let mut word = String::new();
+        let mut chars = cond.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '(' | ')' | '!' => {
+                    if !word.is_empty() {
+                        v.push(std::mem::take(&mut word));
+                    }
+                    v.push(c.to_string());
+                }
+                '&' | '|' => {
+                    if !word.is_empty() {
+                        v.push(std::mem::take(&mut word));
+                    }
+                    if chars.peek() == Some(&c) {
+                        chars.next();
+                    }
+                    v.push(if c == '&' { "&&".into() } else { "||".into() });
+                }
+                c if c.is_whitespace() => {
+                    if !word.is_empty() {
+                        v.push(std::mem::take(&mut word));
+                    }
+                }
+                c => word.push(c),
+            }
+        }
+        if !word.is_empty() {
+            v.push(word);
+        }
+        v
+    };
+    fn or(t: &[String], i: &mut usize, truth: &dyn Fn(&str) -> bool) -> bool {
+        let mut v = and(t, i, truth);
+        while t.get(*i).map(|s| s == "||").unwrap_or(false) {
+            *i += 1;
+            let r = and(t, i, truth);
+            v = v || r;
+        }
+        v
+    }
+    fn and(t: &[String], i: &mut usize, truth: &dyn Fn(&str) -> bool) -> bool {
+        let mut v = unary(t, i, truth);
+        while t.get(*i).map(|s| s == "&&").unwrap_or(false) {
+            *i += 1;
+            let r = unary(t, i, truth);
+            v = v && r;
+        }
+        v
+    }
+    fn unary(t: &[String], i: &mut usize, truth: &dyn Fn(&str) -> bool) -> bool {
+        match t.get(*i).map(|s| s.as_str()) {
+            Some("!") => {
+                *i += 1;
+                !unary(t, i, truth)
+            }
+            Some("(") => {
+                *i += 1;
+                let v = or(t, i, truth);
+                if t.get(*i).map(|s| s == ")").unwrap_or(false) {
+                    *i += 1;
+                }
+                v
+            }
+            Some(w) => {
+                *i += 1;
+                truth(w)
+            }
+            None => false,
+        }
+    }
+    let truth = |w: &str| TRUE.contains(&w);
+    let mut i = 0;
+    or(&tokens, &mut i, &truth)
 }
 
 fn build(lists: Vec<String>) -> Engine {
@@ -220,7 +347,8 @@ pub fn spawn_loader(force: bool) {
     std::thread::spawn(move || {
         let dat_path = dir().join("engine.dat");
         let sig_path = dir().join("lists.txt");
-        let signature = LISTS.join("\n");
+        // Bump the first line when the way lists are processed changes (forces a rebuild).
+        let signature = format!("preprocess-2\n{}", LISTS.join("\n"));
         let same_lists = std::fs::read_to_string(&sig_path).map(|s| s == signature).unwrap_or(false);
         let updated = read_updated();
         if !force {
@@ -251,4 +379,35 @@ pub fn spawn_loader(force: bool) {
             Err(e) => bg::send(BgMsg::ListsFailed(e)),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditions() {
+        assert!(eval_condition("env_chromium"));
+        assert!(!eval_condition("env_mobile"));
+        assert!(eval_condition("!env_mobile"));
+        assert!(eval_condition("env_firefox || env_chromium"));
+        assert!(!eval_condition("env_chromium && env_mobile"));
+        assert!(eval_condition("(env_safari || env_chromium) && !env_mv3"));
+        assert!(!eval_condition("false"));
+        assert!(!eval_condition("adguard"));
+    }
+
+    #[test]
+    fn preprocessing() {
+        let text = "a\n!#if env_mobile\nmobile\n!#include filters-mobile.txt\n!#else\ndesktop\n!#endif\n!#if !env_mobile\n!#if env_firefox\nff\n!#endif\nchrome\n!#endif\nb\n";
+        let mut asked = Vec::new();
+        let out = preprocess(text, &mut |inc| {
+            asked.push(inc.to_string());
+            Some("x".into())
+        });
+        assert_eq!(out, "a\ndesktop\nchrome\nb\n");
+        assert!(asked.is_empty(), "includes inside inactive blocks are not fetched");
+        let out = preprocess("!#include more.txt\nz\n", &mut |_| Some("y".into()));
+        assert_eq!(out, "y\nz\n");
+    }
 }

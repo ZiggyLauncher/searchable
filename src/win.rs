@@ -50,6 +50,7 @@ pub const TIMER_SPARE: usize = 3;
 pub const TIMER_PRERENDER: usize = 4;
 pub const TIMER_ANIM: usize = 5;
 pub const TIMER_POPUP: usize = 6;
+pub const TIMER_DL: usize = 7;
 
 thread_local! {
     static BG: Cell<u32> = const { Cell::new(0x000d0d0d) };
@@ -173,10 +174,17 @@ pub fn create_msg_window() -> HWND {
 }
 
 /// Creates the main browser window (hidden until shown by the caller).
-pub fn create_main(rect: Option<(i32, i32, i32, i32)>, private: bool) -> HWND {
+/// Creates a browser window. `rect` is a saved position (`workspace`: from the last session,
+/// restored like Windows does, moved onto a screen if that monitor is gone) or a screen position.
+pub fn create_main(rect: Option<(i32, i32, i32, i32)>, private: bool, workspace: bool) -> HWND {
     unsafe {
+        let valid = |r: &Option<(i32, i32, i32, i32)>| matches!(r, Some((_, _, w, h)) if *w > 200 && *h > 200);
+        let on_screen = |x: i32, y: i32, w: i32, h: i32| {
+            let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            !windows::Win32::Graphics::Gdi::MonitorFromRect(&r, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL).is_invalid()
+        };
         let (x, y, w, h) = match rect {
-            Some((x, y, w, h)) if w > 200 && h > 200 => (x, y, w, h),
+            Some((x, y, w, h)) if valid(&rect) && !workspace && on_screen(x, y, w, h) => (x, y, w, h),
             _ => {
                 let mut work = RECT::default();
                 let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
@@ -201,6 +209,13 @@ pub fn create_main(rect: Option<(i32, i32, i32, i32)>, private: bool) -> HWND {
             None,
         )
         .unwrap_or_default();
+        if let (true, true, Some((sx, sy, sw, sh))) = (workspace, valid(&rect), rect) {
+            // Workspace coordinates, and off-screen positions pulled back, as Windows does it.
+            let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            wp.showCmd = SW_HIDE.0 as u32;
+            wp.rcNormalPosition = RECT { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
+            let _ = SetWindowPlacement(hwnd, &wp);
+        }
         let pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, 4);
         // Make Windows recompute the frame with our WM_NCCALCSIZE (removes the title bar).
@@ -877,6 +892,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             }
             WM_CLOSE => {
                 dispatch(Ev::CloseWindow(hwnd));
+                LRESULT(0)
+            }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    dispatch(Ev::EndSession);
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

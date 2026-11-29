@@ -65,6 +65,9 @@ html, body { background: var(--surface); overflow: hidden; }
 .dl .acts { display: flex; gap: 2px; flex: none; opacity: .0; transition: opacity .12s; }
 .dl:hover .acts, .dl.live .acts { opacity: 1; }
 .dl .icon-btn { width: 28px; height: 28px; }
+.dl .acts .btn { height: 26px; padding: 0 11px; font-size: 12px; }
+.dl.held .acts { opacity: 1; gap: 6px; }
+.dl.held .ds { color: var(--text-2); white-space: normal; }
 .dlfoot { display: flex; gap: 6px; padding: 6px 4px 2px; }
 .dlfoot .btn { flex: 1; height: 30px; font-size: 12.5px; }
 .dlempty { padding: 26px 10px 28px; text-align: center; color: var(--text-3); }
@@ -122,7 +125,7 @@ html, body { background: var(--surface); overflow: hidden; }
 .bmbox .bb { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .bmbox .btn { height: 32px; }
 .sg { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 12px; border-radius: 9px; min-width: 0; }
-.sg.sel { background: var(--hover); }
+.sg.sel, .sg:hover { background: var(--hover); }
 .sg .i { color: var(--text-2); }
 .sg .t { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 550; font-size: 13.5px; }
 .sg .d { color: var(--text-3); flex: none; }
@@ -184,6 +187,36 @@ function saveBookmark() {
   send({ c: 'bmSave', url: bm.url, title: document.getElementById('bm-name').value, folder: document.getElementById('bm-folder').value });
 }
 let acct = null, ghost = null, tip = '', dl = [], box = null, findText = '';
+// Downloads panel: what the rendered rows show, and whether a mouse button is held on it.
+let dlShown = '', dlPressAt = 0, dlDeferred = false;
+function dlSig(list) { return list.map((d) => d.id + ':' + d.state + ':' + !!d.held + ':' + !!d.exists + ':' + (d.total > 0)).join(','); }
+function dlPressed() { return dlPressAt && performance.now() - dlPressAt < 3000; }
+function dlPatch() {
+  for (const d of dl) {
+    const row = root.querySelector('.dl[data-dl="' + d.id + '"]');
+    if (!row) continue;
+    const ds = row.querySelector('.ds'), st = dlStatus(d);
+    if (ds && ds.textContent !== st) ds.textContent = st;
+    const bar = row.querySelector('.pb i');
+    if (bar) bar.style.width = dlPct(d) + '%';
+  }
+}
+function updateDownloads(list) {
+  dl = list;
+  if (kind !== 'downloads') return;
+  if (dlSig(dl) === dlShown) { dlPatch(); return; }
+  // Rows change (finished, new download...): never under a held mouse button, or the click is lost.
+  if (dlPressed()) { dlDeferred = true; dlPatch(); return; }
+  render();
+}
+root.addEventListener('pointerdown', () => { dlPressAt = performance.now(); }, true);
+const dlRelease = () => {
+  dlPressAt = 0;
+  if (dlDeferred) { dlDeferred = false; setTimeout(() => { if (kind === 'downloads' && !dlPressed()) render(); }, 0); }
+};
+document.addEventListener('pointerup', dlRelease, true);
+document.addEventListener('pointercancel', dlRelease, true);
+window.addEventListener('blur', dlRelease);
 function boxHtml(b) {
   let h = '<div class="pbox"><div class="pt">' + (b.icon ? icon(b.icon, 17) : '') + '<span>' + esc(b.title || '') + '</span></div>';
   if (b.text) h += '<div class="px">' + esc(b.text) + '</div>';
@@ -244,26 +277,33 @@ function fmtEta(s) {
   if (s < 3600) return Math.round(s / 60) + ' min left';
   return Math.round(s / 3600) + ' h left';
 }
+function dlPct(d) { return d.total > 0 ? Math.min(100, Math.round(d.received * 100 / d.total)) : 0; }
+function dlStatus(d) {
+  let status;
+  if (d.held) status = 'This kind of file can harm your computer. Keep it?';
+  else if (d.state === 'progress') status = (d.total > 0 ? fmtSize(d.received) + ' of ' + fmtSize(d.total) : fmtSize(d.received)) + (d.eta >= 0 ? ' \u00b7 ' + fmtEta(d.eta) : '');
+  else if (d.state === 'paused') status = 'Paused \u00b7 ' + fmtSize(d.received) + (d.total > 0 ? ' of ' + fmtSize(d.total) : '');
+  else if (d.state === 'done') status = d.exists ? (fmtSize(d.total) || 'Done') + (d.host ? ' \u00b7 ' + d.host : '') : 'Deleted';
+  else if (d.state === 'cancelled') status = d.reason || 'Cancelled';
+  else status = 'Failed' + (d.reason ? ' · ' + d.reason : '');
+  return status;
+}
 function dlHtml(d) {
   const ext = d.name.includes('.') ? (d.name.split('.').pop() || '').slice(0, 4) : '';
   const live = d.state === 'progress' || d.state === 'paused';
-  let status;
-  if (d.state === 'progress') status = (d.total > 0 ? fmtSize(d.received) + ' of ' + fmtSize(d.total) : fmtSize(d.received)) + (d.eta >= 0 ? ' \u00b7 ' + fmtEta(d.eta) : '');
-  else if (d.state === 'paused') status = 'Paused \u00b7 ' + fmtSize(d.received) + (d.total > 0 ? ' of ' + fmtSize(d.total) : '');
-  else if (d.state === 'done') status = d.exists ? (fmtSize(d.total) || 'Done') + (d.host ? ' \u00b7 ' + d.host : '') : 'Deleted';
-  else if (d.state === 'cancelled') status = 'Cancelled';
-  else status = 'Failed';
-  const pct = d.total > 0 ? Math.min(100, Math.round(d.received * 100 / d.total)) : 0;
+  const status = dlStatus(d);
+  const pct = dlPct(d);
   const btn = (id, ic, t) => '<button class="icon-btn" data-id="' + id + ':' + d.id + '" data-keep="1" title="' + t + '">' + icon(ic, 15) + '</button>';
   let acts = '';
-  if (d.state === 'progress') acts = btn('dlpause', 'stop', 'Pause') + btn('dlcancel', 'close', 'Cancel');
-  else if (d.state === 'paused') acts = btn('dlresume', 'download', 'Resume') + btn('dlcancel', 'close', 'Cancel');
+  if (d.held) acts = '<button class="btn" data-id="dlcancel:' + d.id + '" data-keep="1">Delete</button><button class="btn primary" data-id="dlkeep:' + d.id + '" data-keep="1">Keep</button>';
+  else if (d.state === 'progress') acts = btn('dlpause', 'pause', 'Pause') + btn('dlcancel', 'close', 'Cancel');
+  else if (d.state === 'paused') acts = btn('dlresume', 'play', 'Resume') + btn('dlcancel', 'close', 'Cancel');
   else if (d.state === 'done' && d.exists) acts = btn('dlshow', 'folder', 'Show in folder') + btn('dlremove', 'close', 'Remove from list');
   else if (d.state === 'failed' || d.state === 'cancelled') acts = btn('dlretry', 'reload', 'Try again') + btn('dlremove', 'close', 'Remove from list');
   else acts = btn('dlremove', 'close', 'Remove from list');
-  return '<div class="dl' + (live ? ' live' : '') + (d.state === 'done' && !d.exists ? ' gone' : '') + '"' + (d.state === 'done' && d.exists ? ' data-id="dlopen:' + d.id + '" title="Open"' : '') + '>' +
+  return '<div data-dl="' + d.id + '" class="dl' + (live ? ' live' : '') + (d.held ? ' held' : '') + (d.state === 'done' && !d.exists ? ' gone' : '') + '"' + (d.state === 'done' && d.exists ? ' data-id="dlopen:' + d.id + '" title="Open"' : '') + '>' +
     '<div class="fic">' + (ext ? esc(ext) : icon('download', 16)) + '</div><div class="grow"><div class="dn">' + esc(d.name) + '</div><div class="ds">' + esc(status) + '</div>' +
-    (live ? '<div class="pb' + (d.total > 0 ? '' : ' ind') + '"><i style="width:' + pct + '%"></i></div>' : '') + '</div><div class="acts">' + acts + '</div></div>';
+    (live && !d.held ? '<div class="pb' + (d.total > 0 ? '' : ' ind') + '"><i style="width:' + pct + '%"></i></div>' : '') + '</div><div class="acts">' + acts + '</div></div>';
 }
 function downloadsHtml() {
   const head = '<div class="dlhead"><span class="t">Downloads</span><button class="icon-btn" data-id="dlfolder" title="Open Downloads folder">' + icon('folder', 16) + '</button></div>';
@@ -308,7 +348,7 @@ function render(animate) {
     g('p-cancel').onclick = () => send({ c: 'hide' });
     setTimeout(() => g('p-go').focus(), 30);
     root.onkeydown = (e) => {
-      if (e.key === 'Enter' && e.target.tagName !== 'SELECT') { e.preventDefault(); printSend(); }
+      if (e.key === 'Enter' && e.target.tagName !== 'SELECT' && e.target.tagName !== 'BUTTON') { e.preventDefault(); printSend(); }
       else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
     };
     const r = root.getBoundingClientRect();
@@ -321,11 +361,17 @@ function render(animate) {
     if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
     if (kind === 'box') {
       const btns = box.buttons || [];
-      root.querySelectorAll('[data-b]').forEach((b) => { b.onclick = () => boxSend(btns[+b.dataset.b]); });
-      const first = root.querySelector('[data-f]') || root.querySelector('.btn.primary');
+      // Clicks right as a box appears were aimed at what was there before (e.g. a double-click
+      // on the page, or the previous box in the same spot).
+      const shownAt = performance.now();
+      root.querySelectorAll('[data-b]').forEach((b) => { b.onclick = () => { if (performance.now() - shownAt > 450) boxSend(btns[+b.dataset.b]); }; });
+      // A page's permission / open-app question gets no default answer: keys typed for the page
+      // must never accept it.
+      const first = box.passive ? null : root.querySelector('[data-f]') ||
+        (box.defaultCancel ? root.querySelector('.btn:not(.primary)') : root.querySelector('.btn.primary'));
       setTimeout(() => { if (first) { first.focus(); if (first.select) first.select(); } }, 30);
       root.onkeydown = (e) => {
-        if (e.key === 'Enter' && !(e.target.tagName === 'BUTTON')) { e.preventDefault(); const p = btns.find((x) => x.primary) || btns[0]; if (p) boxSend(p); }
+        if (e.key === 'Enter' && !box.passive && !box.defaultCancel && e.target.tagName !== 'BUTTON') { e.preventDefault(); const p = btns.find((x) => x.primary) || btns[0]; if (p) boxSend(p); }
         else if (e.key === 'Escape') { e.preventDefault(); const c = btns.find((x) => !x.accept) || btns[0]; if (c) boxSend(c); }
       };
     } else {
@@ -347,6 +393,7 @@ function render(animate) {
   if (kind === 'downloads') {
     const scroll = root.querySelector('.dllist') ? root.querySelector('.dllist').scrollTop : 0;
     root.innerHTML = downloadsHtml();
+    dlShown = dlSig(dl);
     if (root.querySelector('.dllist')) root.querySelector('.dllist').scrollTop = scroll;
     if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
     root.onkeydown = null;
@@ -354,6 +401,7 @@ function render(animate) {
     send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
     return;
   }
+  root.onkeydown = null;
   root.innerHTML = kind === 'bookmark' ? bookmarkHtml(bm) : kind === 'acctEdit' ? acctEditHtml(acct) : kind === 'ghost' ? ghostHtml(ghost)
     : kind === 'suggest' ? items.map(sgHtml).join('') : items.map(menuHtml).join('');
   if (kind === 'acctEdit') {
@@ -384,8 +432,6 @@ function render(animate) {
       if (e.key === 'Enter') { e.preventDefault(); saveBookmark(); }
       else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
     };
-  } else {
-    root.onkeydown = null;
   }
   const r = root.getBoundingClientRect();
   send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
@@ -400,10 +446,7 @@ root.addEventListener('click', (e) => {
   const b = e.target.closest('[data-id]');
   if (b && b.dataset.id) send({ c: 'pick', id: b.dataset.id, keep: !!b.dataset.keep });
 });
-root.addEventListener('mousemove', (e) => {
-  const s = e.target.closest('[data-i]');
-  if (s && +s.dataset.i !== sel) { sel = +s.dataset.i; markSel(); }
-});
+
 onMessage((m) => {
   if (m.t === 'show') {
     setTheme(m.dark);
@@ -411,7 +454,7 @@ onMessage((m) => {
     kind = m.kind; items = m.items || []; sel = m.sel || 0; width = m.width || 260; bm = m.bm || null; acct = m.acct || null; ghost = m.ghost || null; tip = m.tip || ''; dl = m.dl || []; box = m.box || null; pr = m.print || null; if (m.find) findText = m.find.text || '';
     render(!again);
   } else if (m.t === 'update') {
-    if (m.dl) { if (kind === 'downloads') { dl = m.dl; render(); } }
+    if (m.dl) updateDownloads(m.dl);
     else { items = m.items || []; render(); }
   } else if (m.t === 'findCount') {
     const c = document.getElementById('fc');

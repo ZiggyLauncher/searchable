@@ -148,7 +148,7 @@ function sbJsonPruneFetch(rawPaths = '', rawRequired = '', ...extra) {
       const req = args[0];
       const url = typeof req === 'string' ? req : (req && req.url) || String(req);
       if (re && !re.test(url)) return p;
-      return p.then((resp) => resp.clone().json().then((obj) => {
+      return p.then((resp) => !/json/i.test(resp.headers.get('content-type') || '') ? resp : resp.clone().json().then((obj) => {
         if (!obj || typeof obj !== 'object' || !required.every((r) => has(obj, r))) return resp;
         for (const path of paths) del(obj, path.split('.'));
         return new Response(JSON.stringify(obj), { status: resp.status, statusText: resp.statusText, headers: resp.headers });
@@ -206,6 +206,7 @@ function sbJsonPruneXhr(rawPaths = '', rawRequired = '', ...extra) {
 
 // @resource no-setTimeout-if.js nostif.js prevent-setTimeout.js setTimeout-defuser.js
 function sbNoSetTimeoutIf(needle = '', delay = '') {
+  if (needle === '' && delay === '') return;
   const notNeedle = needle.startsWith('!'); if (notNeedle) needle = needle.slice(1);
   const notDelay = delay.startsWith('!'); if (notDelay) delay = delay.slice(1);
   const m = /^\/(.+)\/([gimsu]*)$/.exec(needle);
@@ -226,6 +227,7 @@ function sbNoSetTimeoutIf(needle = '', delay = '') {
 
 // @resource no-setInterval-if.js nosiif.js prevent-setInterval.js setInterval-defuser.js
 function sbNoSetIntervalIf(needle = '', delay = '') {
+  if (needle === '' && delay === '') return;
   const notNeedle = needle.startsWith('!'); if (notNeedle) needle = needle.slice(1);
   const notDelay = delay.startsWith('!'); if (notDelay) delay = delay.slice(1);
   const m = /^\/(.+)\/([gimsu]*)$/.exec(needle);
@@ -290,7 +292,7 @@ function sbPreventFetch(needle = '') {
     apply(t, thisArg, args) {
       const req = args[0], init = args[1] || {};
       const props = { url: typeof req === 'string' ? req : (req && req.url) || String(req), method: init.method || (req && req.method) || 'GET' };
-      const hit = tests.length === 0 || tests.every((x) => x.re && x.re.test(String(props[x.key] || '')));
+      const hit = tests.length > 0 && tests.every((x) => x.re && x.re.test(String(props[x.key] || '')));
       if (hit) return Promise.resolve(new Response('', { status: 200, statusText: 'OK' }));
       return Reflect.apply(t, thisArg, args);
     },
@@ -299,6 +301,7 @@ function sbPreventFetch(needle = '') {
 
 // @resource prevent-xhr.js no-xhr-if.js
 function sbPreventXhr(needle = '') {
+  if (!needle) return;
   const m = /^\/(.+)\/([gimsu]*)$/.exec(needle.replace(/^url:/, ''));
   let re = null;
   try { re = needle ? (m ? new RegExp(m[1], m[2]) : new RegExp(needle.replace(/^url:/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))) : null; } catch (e) {}
@@ -328,12 +331,15 @@ function sbAeld(type = '', needle = '') {
     const m = /^\/(.+)\/([gimsu]*)$/.exec(s);
     try { return m ? new RegExp(m[1], m[2]) : new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')); } catch (e) { return null; }
   };
-  const typeRe = toRe(type), fnRe = toRe(needle);
+  if (!type && !needle) return;
+  const typeRx = /^\/(.+)\/([gimsu]*)$/.test(type) ? toRe(type) : null;
+  const fnRe = toRe(needle);
+  const typeOk = (t) => !type || (typeRx ? typeRx.test(t) : t === type);
   EventTarget.prototype.addEventListener = new Proxy(EventTarget.prototype.addEventListener, {
     apply(t, thisArg, args) {
       let fnText = '';
       try { fnText = String(args[1]); } catch (e) {}
-      if ((!typeRe || typeRe.test(String(args[0]))) && (!fnRe || fnRe.test(fnText))) return;
+      if (typeOk(String(args[0])) && (!fnRe || fnRe.test(fnText))) return;
       return Reflect.apply(t, thisArg, args);
     },
   });
@@ -360,7 +366,7 @@ function sbRemoveAttr(attrs = '', selector = '') {
   if (!list.length) return;
   const sel = selector || list.map((a) => '[' + a + ']').join(',');
   const run = () => {
-    try { for (const el of document.querySelectorAll(sel)) for (const a of list) el.removeAttribute(a); } catch (e) {}
+    try { for (const el of document.querySelectorAll(sel)) for (const a of list) if (el.hasAttribute(a)) el.removeAttribute(a); } catch (e) {}
   };
   run();
   new MutationObserver(run).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: list });
@@ -373,7 +379,9 @@ function sbRemoveClass(classes = '', selector = '') {
   if (!list.length) return;
   const sel = selector || list.map((c) => '.' + CSS.escape(c)).join(',');
   const run = () => {
-    try { for (const el of document.querySelectorAll(sel)) el.classList.remove(...list); } catch (e) {}
+    try {
+      for (const el of document.querySelectorAll(sel)) for (const c of list) if (el.classList.contains(c)) el.classList.remove(c);
+    } catch (e) {}
   };
   run();
   new MutationObserver(run).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });

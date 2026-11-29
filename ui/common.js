@@ -32,6 +32,8 @@ const ICONS = {
   info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   sidebar: '<rect x="3.5" y="4.5" width="17" height="15" rx="3.5"/><path d="M9.5 4.5v15"/>',
+  pause: '<path d="M9 6v12M15 6v12"/>',
+  play: '<path d="M8 5.8v12.4a.8.8 0 0 0 1.2.7l9.6-6.2a.8.8 0 0 0 0-1.4L9.2 5.1A.8.8 0 0 0 8 5.8z"/>',
   trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>',
   edit: '<path d="M4.5 19.5h4l10-10-4-4-10 10z"/>',
   folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
@@ -109,6 +111,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const t = el.getAttribute('title');
     if (t === null) return;
     el.removeAttribute('title');
+    if ((el.dataset.tip || '') === t) return;
     if (t) el.dataset.tip = t; else delete el.dataset.tip;
     if (el === cur && shown) show(el);
   };

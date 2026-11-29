@@ -42,6 +42,7 @@ const TAB_JS: &str = r#"(()=>{try{const w=window.chrome&&chrome.webview;if(!w||w
 const h=e=>{const a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a)return;
 if(e.button===1||((e.ctrlKey||e.metaKey)&&e.button===0))w.postMessage({hint:'bg'});};
 addEventListener('auxclick',h,true);addEventListener('click',h,true);
+let typed=false;addEventListener('input',e=>{if(typed)return;const t=e.target;if(t&&(t.isContentEditable||/^(TEXTAREA|SELECT)$/.test(t.tagName)||(t.tagName==='INPUT'&&!/^(password|search|checkbox|radio|range|color|button|submit)$/i.test(t.type||'')))){typed=true;w.postMessage({dirty:true});}},true);
 try{window.print=function(){w.postMessage({print:true});};}catch(_){}
 addEventListener('click',e=>{if(!e.altKey||e.ctrlKey||e.shiftKey||e.metaKey||e.button!==0)return;const a=e.target&&e.target.closest&&e.target.closest('a[href]');
 if(!a||!/^https?:/i.test(a.href))return;e.preventDefault();e.stopImmediatePropagation();w.postMessage({glance:a.href});},true);
@@ -113,7 +114,8 @@ pub enum Ev {
     ExtPopupCreated(u64, Option<ICoreWebView2Controller>, String),
     ExtPopupSize(u64, String),
     ExtPopupClose(u64),
-    TabCreated(u64, u64, Option<ICoreWebView2Controller>),
+    /// (window, tab, creation number, controller)
+    TabCreated(u64, u64, u32, Option<ICoreWebView2Controller>),
     UiMsg(u64, String),
     PopupMsg(u64, String),
     TabMsg(u64, u64, String, String),
@@ -143,6 +145,8 @@ pub enum Ev {
     /// Glance header/backdrop action: 0 close, 1 open as tab, 2 copy link, 9 resized.
     Glance(u8),
     GlanceCreated(u64, Option<ICoreWebView2Controller>),
+    /// Windows is shutting down or signing out: save everything now.
+    EndSession,
     ScriptDialog(u64, ICoreWebView2ScriptDialogOpeningEventArgs, ICoreWebView2Deferral),
     Permission(u64, ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Deferral),
     BasicAuth(u64, ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Deferral),
@@ -158,12 +162,19 @@ enum Pending {
     Permission(u64, ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Deferral),
     Auth(u64, ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Deferral),
     External(u64, ICoreWebView2LaunchingExternalUriSchemeEventArgs, ICoreWebView2Deferral),
+    /// Closing Searchable (a window, or everything) while downloads are running.
+    Quit { win: u64, all: bool, count: usize },
+    /// A page stopped responding: wait or reload.
+    Unresponsive(u64),
 }
 
 impl Pending {
+    /// The tab asking (0 for Searchable's own questions, which belong to no tab).
     fn tab(&self) -> u64 {
         match self {
             Pending::Dialog(t, ..) | Pending::Permission(t, ..) | Pending::Auth(t, ..) | Pending::External(t, ..) => *t,
+            Pending::Quit { .. } => 0,
+            Pending::Unresponsive(t) => *t,
         }
     }
     /// Answers the request: `accept` with the box's field values, or a cancel/deny.
@@ -209,6 +220,8 @@ impl Pending {
                         sys::open_external(&uri);
                     }
                 }
+                // Handled by the "boxBtn" message (they need the app).
+                Pending::Quit { .. } | Pending::Unresponsive(_) => {}
             }
         }
     }
@@ -248,8 +261,9 @@ thread_local! {
     static FS_WINS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
     /// Hosts whose invalid certificate the user chose to accept (this session only).
     static CERT_ALLOW: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// A menu or the Glance is open, so Esc in a page is Searchable's (to close it).
-    static ESC_WANTED: Cell<bool> = const { Cell::new(false) };
+    /// Pages whose Esc key is Searchable's: the front page of a window with an open menu or in
+    /// F11 full screen, and the Glance.
+    static ESC_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
 }
 
 pub fn install(app: App) {
@@ -336,12 +350,17 @@ pub enum Cmd {
     DevTools,
     /// Show the next waiting page box (internal).
     NextPending,
+    /// Show or hide the bookmarks (Ctrl+Shift+B).
+    ToggleBookmarks,
 }
 
 fn accel_cmd(win: u64, vk: u32, ctrl: bool, shift: bool, alt: bool, from_ui: bool) -> Option<Cmd> {
     use Cmd::*;
     let key = |c: char| vk == c as u32;
     if ctrl && !alt {
+        if key('B') && shift {
+            return Some(ToggleBookmarks);
+        }
         if key('T') {
             return Some(if shift { ReopenTab } else { NewTab });
         }
@@ -446,8 +465,8 @@ fn accel_handler(id: u64, from_ui: bool) -> ICoreWebView2AcceleratorKeyPressedEv
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-            let fs_any = FS_WINS.with(|f| !f.borrow().is_empty()) || ESC_WANTED.with(|e| e.get());
-            let cmd = if from_ui { accel_cmd(id, vk, ctrl, shift, alt, true) } else if vk == 0x1B && fs_any && !ctrl && !alt {
+            let esc_ours = !from_ui && ESC_TABS.with(|e| e.borrow().contains(&id));
+            let cmd = if from_ui { accel_cmd(id, vk, ctrl, shift, alt, true) } else if vk == 0x1B && esc_ours && !ctrl && !alt {
                 Some(Cmd::Escape)
             } else {
                 accel_cmd(0, vk, ctrl, shift, alt, false)
@@ -516,6 +535,13 @@ pub struct Tab {
     newtab_fwd: Option<String>,
     /// Account (WebView2 profile) of this tab.
     profile: String,
+    /// Number of the last view creation started for this tab (older results are dropped).
+    view_no: u32,
+    /// The page has text typed into it (it is not unloaded in the background).
+    form_dirty: bool,
+    /// Icon the engine reported when this tab started loading another site: it keeps reporting
+    /// it for pages without an icon of their own, so it is ignored until a different one comes.
+    stale_icon: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -555,6 +581,10 @@ struct Popup {
     size: (f64, f64),
     /// Outside clicks are being watched for what is shown (set once per shown content).
     watched: bool,
+    /// Number of the toolbar request this popup answers (0: not opened by the toolbar).
+    ui_seq: u64,
+    /// A page's question shown without taking keyboard focus (the user may be typing).
+    passive: bool,
 }
 
 struct ExtPopup {
@@ -587,6 +617,8 @@ pub struct Win {
     ctx: Option<CtxPending>,
     pending: Option<Pending>,
     pending_queue: VecDeque<Pending>,
+    /// Number of the toolbar request being handled right now (0 outside of toolbar messages).
+    ui_seq_now: u64,
     find_text: String,
     /// Tab the find box is searching in.
     find_tab: u64,
@@ -646,9 +678,17 @@ pub struct App {
     dl_ops: HashMap<u64, ICoreWebView2DownloadOperation>,
     dl_started: HashMap<u64, (Instant, i64)>,
     dl_pushed: Instant,
-    /// Tabs that only existed to start a download: hidden, kept alive until it finishes (closing
-    /// the page would cancel it).
+    /// Pages kept alive (hidden) while a download they started is running, because closing the
+    /// page would cancel it: (window id, tab).
     dl_hosts: Vec<(u64, Tab)>,
+    /// Tab that started each running download.
+    dl_tabs: HashMap<u64, u64>,
+    /// The user agreed to close Searchable although downloads were running.
+    quit_ok: bool,
+    /// Downloads the engine holds for a decision (complete, but "can harm your computer").
+    dl_held: HashSet<u64>,
+    /// Held downloads the user chose to keep: (id, safe copy, final path, when).
+    dl_keep: Vec<(u64, PathBuf, PathBuf, Instant)>,
     find_hooked: HashMap<u64, ICoreWebView2Find>,
     glance: Option<Glance>,
     glance_anim: Option<(Instant, GlanceAnim)>,
@@ -702,6 +742,9 @@ fn new_tab_state(id: u64, url: &str, title: &str) -> Tab {
         from_newtab: false,
         newtab_fwd: None,
         profile: String::new(),
+        view_no: 0,
+        form_dirty: false,
+        stale_icon: String::new(),
     }
 }
 
@@ -733,7 +776,7 @@ pub fn args_to_urls(args: &[String], engine: &str) -> Vec<String> {
         .map(|a| {
             let p = std::path::Path::new(a);
             if p.is_absolute() && p.exists() {
-                format!("file:///{}", a.replace('\\', "/"))
+                file_url(a)
             } else {
                 resolve_input(a, engine)
             }
@@ -766,9 +809,21 @@ impl App {
             downloads: store::load_downloads()
                 .into_iter()
                 .map(|mut d| {
-                    // A download still running when the app closed did not finish.
+                    // Still "running" from the last session: finished if the whole file is there,
+                    // otherwise it was cut off when Searchable closed.
                     if d.state == "progress" || d.state == "paused" {
-                        d.state = "failed".into();
+                        let len = std::fs::metadata(&d.path).map(|m| m.len() as i64).ok();
+                        match len {
+                            Some(l) if l > 0 && (d.total <= 0 || l == d.total) => {
+                                d.state = "done".into();
+                                d.received = l;
+                                d.total = l;
+                            }
+                            _ => {
+                                d.state = "failed".into();
+                                d.reason = "Stopped when Searchable closed".into();
+                            }
+                        }
                     }
                     d
                 })
@@ -777,6 +832,10 @@ impl App {
             dl_started: HashMap::new(),
             dl_pushed: Instant::now(),
             dl_hosts: Vec::new(),
+            dl_tabs: HashMap::new(),
+            quit_ok: false,
+            dl_held: HashSet::new(),
+            dl_keep: Vec::new(),
             find_hooked: HashMap::new(),
             glance: None,
             glance_anim: None,
@@ -853,7 +912,14 @@ impl App {
                 if let Some(wi) = self.wi_hwnd(h) {
                     self.layout(wi);
                     self.place_glance(wi);
-                    if !matches!(self.windows[wi].popup.kind, PopupKind::Box | PopupKind::Find) {
+                    let kind = self.windows[wi].popup.kind;
+                    if matches!(kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) {
+                        if self.windows[wi].popup.visible {
+                            let (sw, sh) = self.windows[wi].popup.size;
+                            self.windows[wi].popup.anchor = self.box_anchor(wi, if kind == PopupKind::Find { kind } else { PopupKind::Box }, sw);
+                            self.place_popup(wi, sw, sh);
+                        }
+                    } else {
                         self.hide_popup(wi);
                     }
                     self.mark(wi);
@@ -862,10 +928,10 @@ impl App {
             Ev::Moved(h) => {
                 if let Some(wi) = self.wi_hwnd(h) {
                     self.place_glance(wi);
-                    if matches!(self.windows[wi].popup.kind, PopupKind::Box | PopupKind::Find) && self.windows[wi].popup.visible {
+                    if matches!(self.windows[wi].popup.kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) && self.windows[wi].popup.visible {
                         let kind = self.windows[wi].popup.kind;
                         let (sw, sh) = self.windows[wi].popup.size;
-                        self.windows[wi].popup.anchor = self.box_anchor(wi, kind, sw);
+                        self.windows[wi].popup.anchor = self.box_anchor(wi, if kind == PopupKind::Find { kind } else { PopupKind::Box }, sw);
                         self.place_popup(wi, sw, sh);
                     } else {
                         self.hide_popup(wi);
@@ -906,7 +972,7 @@ impl App {
                 }
             }
             Ev::CloseWindow(h) => {
-                if let Some(wi) = self.wi_hwnd(h) {
+                if let Some(wi) = self.wi_hwnd(h).filter(|&wi| self.confirm_close(wi, false)) {
                     self.close_window(wi);
                 }
             }
@@ -928,6 +994,8 @@ impl App {
             Ev::Timer(id) => {
                 if id == win::TIMER_TICK {
                     self.tick();
+                } else if id == win::TIMER_DL {
+                    self.poll_downloads();
                 } else if id == win::TIMER_POPUP {
                     self.check_outside_click();
                 } else if id == win::TIMER_ANIM {
@@ -967,7 +1035,7 @@ impl App {
                     }
                     if self.session_dirty {
                         self.session_dirty = false;
-                        store::save_session(&self.session());
+                        self.save_session();
                     }
                 }
             }
@@ -983,7 +1051,7 @@ impl App {
                     self.close_ext_popup(wi);
                 }
             }
-            Ev::TabCreated(win, tab, ctrl) => self.on_tab_created(win, tab, ctrl),
+            Ev::TabCreated(win, tab, view_no, ctrl) => self.on_tab_created(win, tab, view_no, ctrl),
             Ev::UiMsg(win, json) => {
                 if let (Some(wi), Ok(v)) = (self.wi(win), serde_json::from_str::<Value>(&json)) {
                     self.on_ui_msg(wi, v);
@@ -1009,11 +1077,20 @@ impl App {
                         t.newtab_fwd = None;
                     }
                     if !(uri.starts_with("data:") || uri == "about:blank") {
-                        if site_root(&host_of(&uri)) != site_root(&host_of(&t.url)) {
+                        // The page on screen (t.url may already hold the new address).
+                        let shown = t.view.as_ref().map(|v| wv::source(&v.wv)).filter(|u| !u.is_empty()).unwrap_or_else(|| t.url.clone());
+                        if site_root(&host_of(&uri)) != site_root(&host_of(&shown)) {
                             t.favicon.clear();
+                            t.stale_icon = t
+                                .view
+                                .as_ref()
+                                .and_then(|v| v.wv.cast::<ICoreWebView2_15>().ok())
+                                .map(|w15| get_str(|p| unsafe { w15.FaviconUri(p) }))
+                                .unwrap_or_default();
                         }
                         t.url = uri;
                     }
+                    t.form_dirty = false;
                     t.nav_start = Some(Instant::now());
                     if let Some(v) = &t.view {
                         if let Ok(c2) = v.ctrl.cast::<ICoreWebView2Controller2>() {
@@ -1057,6 +1134,12 @@ impl App {
             Ev::StatusText(tab, text) => self.on_status_text(tab, text),
             Ev::FindCount(tab) => self.on_find_count(tab),
             Ev::Glance(cmd) => self.glance_cmd(cmd),
+            Ev::EndSession => {
+                self.save_session();
+                self.session_dirty = false;
+                self.save_downloads();
+                self.save_all();
+            }
             Ev::PrintPdf(win, opts, path) => {
                 if let (Some(wi), Some(path)) = (self.wi(win), path) {
                     self.print_now(wi, &opts, Some(path));
@@ -1135,7 +1218,8 @@ impl App {
                             }
                         }
                     }
-                    Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find | Cmd::Print | Cmd::Fullscreen | Cmd::Bookmark | Cmd::FocusAddress | Cmd::NextPending => {}
+                    Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find | Cmd::Print | Cmd::Fullscreen | Cmd::Bookmark | Cmd::FocusAddress | Cmd::NextPending
+                    | Cmd::ToggleBookmarks => {}
                     other => {
                         let win = self.glance.as_ref().map(|g| g.win).unwrap_or(0);
                         self.close_glance();
@@ -1384,15 +1468,58 @@ impl App {
                         v.close();
                     }
                     t.creating = false;
+                    t.view_no = t.view_no.wrapping_add(1);
                     t.pending_url = Some(t.url.clone());
                 }
+                if let Some(v) = w.prerender.take().and_then(|t| t.view) {
+                    v.close();
+                }
+                // Questions from pages that no longer exist.
+                w.pending = None;
+                w.pending_queue.retain(|p| p.tab() == 0);
+                w.ctx = None;
+                w.popup.kind = PopupKind::None;
+                w.popup.visible = false;
+                unsafe {
+                    let _ = ShowWindow(w.popup.hwnd, SW_HIDE);
+                }
             }
+            for wi in 0..self.windows.len() {
+                self.close_ext_popup(wi);
+            }
+            self.close_glance_now();
+            for (_, t) in self.dl_hosts.drain(..) {
+                if let Some(v) = t.view {
+                    v.close();
+                }
+            }
+            // Running downloads ended with the engine.
+            let live: Vec<u64> = self.dl_ops.drain().map(|(id, _)| id).collect();
+            for d in self.downloads.iter_mut().filter(|d| live.contains(&d.id)) {
+                d.state = "failed".into();
+                d.reason = "Interrupted".into();
+            }
+            self.dl_tabs.clear();
+            self.dl_held.clear();
+            self.find_hooked.clear();
+            self.save_downloads();
             let _ = wv::create_environment(&data_dir().join("Profile"), |env| dispatch(Ev::EnvReady(env)));
             return;
         }
-        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0
-            || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE.0
-        {
+        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE.0 {
+            // A busy page may still finish (and reloading would lose its work): ask.
+            if let Some((wi, _)) = self.find(win, tab) {
+                let w = &self.windows[wi];
+                let asked = matches!(&w.pending, Some(Pending::Unresponsive(t)) if *t == tab)
+                    || w.pending_queue.iter().any(|p| matches!(p, Pending::Unresponsive(t) if *t == tab));
+                if !asked {
+                    self.windows[wi].pending_queue.push_back(Pending::Unresponsive(tab));
+                    self.next_pending(wi);
+                }
+            }
+            return;
+        }
+        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0 {
             if let Some((wi, ti)) = self.find(win, tab) {
                 if self.windows[wi].active == tab {
                     if let Some(v) = &self.windows[wi].tabs[ti].view {
@@ -1421,7 +1548,8 @@ impl App {
     fn open_window(&mut self, private: bool, profile: &str, tabs: Vec<SessTab>, adopt: Option<Tab>, active: usize, rect: Option<(i32, i32, i32, i32)>, maximized: bool) -> usize {
         let profile = if private { "private".to_string() } else if profile.is_empty() { "main".to_string() } else { profile.to_string() };
         let dark = is_dark();
-        let hwnd = win::create_main(rect, private);
+        // Saved windows have workspace coordinates; a tab dragged out has screen coordinates.
+        let hwnd = win::create_main(rect, private, adopt.is_none());
         win::apply_dwm_theme(hwnd, dark);
         let popup_hwnd = win::create_popup(hwnd, false);
         win::apply_dwm_theme(popup_hwnd, dark);
@@ -1434,7 +1562,7 @@ impl App {
             ui: None,
             ui_ready: false,
             ui_creating: false,
-            popup: Popup { active: false, hwnd: popup_hwnd, view: None, ready: false, kind: PopupKind::None, visible: false, anchor: (0, 0), align_right: false, tip_side: 0, size: (0.0, 0.0), watched: false },
+            popup: Popup { active: false, hwnd: popup_hwnd, view: None, ready: false, kind: PopupKind::None, visible: false, anchor: (0, 0), align_right: false, tip_side: 0, size: (0.0, 0.0), watched: false, ui_seq: 0, passive: false },
             ext_popup: None,
             ext_anchor: (0, 0),
             tabs: Vec::new(),
@@ -1456,6 +1584,7 @@ impl App {
             ctx: None,
             pending: None,
             pending_queue: VecDeque::new(),
+            ui_seq_now: 0,
             find_text: String::new(),
             find_tab: 0,
             corner_key: (0, 0),
@@ -1515,10 +1644,27 @@ impl App {
         if self.glance.as_ref().map(|g| g.win == self.windows[wi].id).unwrap_or(false) {
             self.close_glance_now();
         }
-        if self.windows.len() == 1 && !self.quitting {
-            self.quitting = true;
-            store::save_session(&self.session());
+        // The last window, or the last normal one (only private windows stay open): this is the
+        // session to restore next time, so it is saved now, while the window still exists.
+        let last_normal = !self.windows[wi].private && self.windows.iter().filter(|w| !w.private).count() == 1;
+        if (self.windows.len() == 1 || last_normal) && !self.quitting {
+            self.save_session();
             self.session_dirty = false;
+        }
+        if self.windows.len() == 1 {
+            self.quitting = true;
+        }
+        // Hidden pages running downloads live on in another window (their window is going away).
+        let gone = self.windows[wi].id;
+        if let Some((oid, oh)) = self.windows.iter().find(|w| w.id != gone).map(|w| (w.id, w.hwnd)) {
+            for (win, t) in self.dl_hosts.iter_mut().filter(|(win, _)| *win == gone) {
+                if let Some(v) = &t.view {
+                    unsafe {
+                        let _ = v.ctrl.SetParentWindow(oh);
+                    }
+                }
+                *win = oid;
+            }
         }
         let w = self.windows.remove(wi);
         FS_WINS.with(|f| f.borrow_mut().remove(&w.id));
@@ -1566,19 +1712,39 @@ impl App {
 
     pub fn save_all(&mut self) {
         self.history.save_if_dirty();
+        if std::mem::take(&mut self.site_names_dirty) {
+            store::save_site_names(&self.site_names);
+        }
+        if std::mem::take(&mut self.favicons_dirty) {
+            store::save_favicons(&self.favicons);
+        }
         if !self.quitting {
-            store::save_session(&self.session());
+            self.save_session();
         }
         store::flush_all();
     }
 
     fn quit(&mut self) {
         self.quitting = true;
-        store::save_session(&self.session());
+        self.save_session();
         while !self.windows.is_empty() {
             let last = self.windows.len() - 1;
             self.close_window(last);
         }
+    }
+
+    /// Saves the open windows for next time - only while a normal window is open, so private
+    /// windows can never replace the last session with an empty one.
+    fn save_session(&self) {
+        if self.windows.iter().any(|w| !w.private) {
+            store::save_session(&self.session());
+        }
+    }
+
+    /// Saves the download list (downloads from private windows are never written to disk).
+    fn save_downloads(&self) {
+        let list: Vec<store::Download> = self.downloads.iter().filter(|d| !d.private).cloned().collect();
+        store::save_downloads(&list);
     }
 
     fn session(&self) -> Vec<SessWindow> {
@@ -1586,13 +1752,12 @@ impl App {
             .iter()
             .filter(|w| !w.private)
             .map(|w| {
-                let tabs: Vec<SessTab> = w
-                    .tabs
+                let kept: Vec<&Tab> = w.tabs.iter().filter(|t| !t.url.is_empty() && !t.url.starts_with("chrome-extension://")).collect();
+                let tabs: Vec<SessTab> = kept
                     .iter()
-                    .filter(|t| !t.url.is_empty() && !t.url.starts_with("chrome-extension://"))
                     .map(|t| SessTab { url: t.url.clone(), title: t.title.clone(), profile: t.profile.clone(), favicon: t.favicon.clone() })
                     .collect();
-                let active = w.tabs.iter().position(|t| t.id == w.active).unwrap_or(0).min(tabs.len().saturating_sub(1));
+                let active = kept.iter().position(|t| t.id == w.active).unwrap_or(0).min(tabs.len().saturating_sub(1));
                 let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                 let (rect, maximized) = unsafe {
                     if GetWindowPlacement(w.hwnd, &mut wp).is_ok() {
@@ -1730,6 +1895,7 @@ impl App {
         self.hide_popup(wi);
         self.layout(wi);
         self.mark(wi);
+        self.update_esc();
     }
 
     fn exit_fs(&mut self, wi: usize) {
@@ -1753,6 +1919,7 @@ impl App {
         }
         self.layout(wi);
         self.mark(wi);
+        self.update_esc();
     }
 
     fn restore_focus(&mut self, wi: usize) {
@@ -1914,15 +2081,17 @@ impl App {
             (get_str(|p| op.Uri(p)), get_str(|p| op.ResultFilePath(p)), total)
         };
         // A navigation that turned into a download leaves the tab where it was (and a tab opened
-        // only for the download goes away), so restoring the session never downloads it again.
+        // only for the download goes away, its page kept alive hidden until the download ends),
+        // so restoring the session never downloads it again.
         if let Some((wi, ti)) = self.find(win, tab) {
             let t = &self.windows[wi].tabs[ti];
             if strip_fragment(&t.url) == strip_fragment(&url) {
                 let src = t.view.as_ref().map(|v| wv::source(&v.wv)).unwrap_or_default();
                 if src.is_empty() || src == "about:blank" || strip_fragment(&src) == strip_fragment(&url) {
                     if self.windows[wi].tabs.len() > 1 {
+                        let wid = self.windows[wi].id;
                         if let Some(t) = self.take_tab_out(wi, tab) {
-                            self.dl_hosts.push((id, t));
+                            self.dl_hosts.push((wid, t));
                         }
                         self.session_dirty = true;
                     } else {
@@ -1937,9 +2106,12 @@ impl App {
                 }
             }
         }
-        self.downloads.insert(0, store::Download { id, url, path, total, received: 0, state: "progress".into(), ts: now_ms() });
+        let private = self.wi(win).map(|wi| self.windows[wi].private).unwrap_or(false);
+        self.downloads.insert(0, store::Download { id, url, path, total, received: 0, state: "progress".into(), ts: now_ms(), reason: String::new(), private });
         self.downloads.truncate(200);
+        self.save_downloads();
         self.dl_started.insert(id, (Instant::now(), 0));
+        self.dl_tabs.insert(id, tab);
         unsafe {
             let mut tok = 0i64;
             let _ = op.add_BytesReceivedChanged(
@@ -1956,27 +2128,33 @@ impl App {
                 })),
                 &mut tok,
             );
+            // Polled too, in case an event is missed.
+            SetTimer(Some(self.msg_hwnd), win::TIMER_DL, 1000, None);
         }
         self.dl_ops.insert(id, op);
-        store::save_downloads(&self.downloads);
-        self.mark_all();
+        // Small files are often finished before the listeners above were attached.
+        self.on_download_changed(id, true);
         // Like other browsers: the panel opens to show the new download.
         if let Some(wi) = self.wi(win) {
             let fg = unsafe { GetForegroundWindow() } == self.windows[wi].hwnd;
             if fg && matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip | PopupKind::Downloads) {
                 self.ui_post(wi, &json!({"t": "openDownloads", "open": true}));
-            } else {
-                self.push_downloads();
             }
         }
     }
 
-    fn on_download_changed(&mut self, id: u64, state_changed: bool) {
+    /// Reads a download's state from the engine. `event` is true for engine state changes; any
+    /// change of state found here (also while polling) is saved and shown.
+    fn on_download_changed(&mut self, id: u64, event: bool) {
         let Some(op) = self.dl_ops.get(&id).cloned() else { return };
-        let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) else { return };
+        let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) else {
+            self.dl_ops.remove(&id);
+            return;
+        };
+        let before = d.state.clone();
         unsafe {
             let mut v = 0i64;
-            if op.BytesReceived(&mut v).is_ok() {
+            if op.BytesReceived(&mut v).is_ok() && v >= 0 {
                 d.received = v;
             }
             if op.TotalBytesToReceive(&mut v).is_ok() && v > 0 {
@@ -1990,51 +2168,157 @@ impl App {
             let _ = op.State(&mut st);
             if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                 d.state = "done".into();
-                if d.total <= 0 {
+                d.reason.clear();
+                if d.total <= 0 || d.received > d.total {
                     d.total = d.received;
                 }
             } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
                 let mut r = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
                 let _ = op.InterruptReason(&mut r);
-                let paused = d.state == "paused";
-                let resumable = get_bool(|b| op.CanResume(b));
-                d.state = if r == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
-                    "cancelled".into()
-                } else if paused || (resumable && r == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) {
-                    "paused".into()
+                if r == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED && self.dl_keep.iter().any(|k| k.0 == id) {
+                    // Cancelled to keep the held file (see download_action "dlkeep").
+                    d.state = "done".into();
+                    d.reason.clear();
+                } else if r == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                    d.state = "cancelled".into();
+                } else if r == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED || (d.state == "paused" && get_bool(|b| op.CanResume(b))) {
+                    d.state = "paused".into();
                 } else {
-                    "failed".into()
-                };
+                    d.state = "failed".into();
+                    d.reason = download_reason(r).to_string();
+                }
             } else if d.state != "paused" {
                 d.state = "progress".into();
             }
         }
-        let finished = matches!(d.state.as_str(), "done" | "cancelled" | "failed");
-        if finished {
+        // All bytes are in and the file already has its final name, yet the engine still says
+        // "in progress": it is holding the file for a keep-or-delete decision.
+        let held = d.state == "progress"
+            && d.received > 0
+            && std::fs::metadata(&d.path).map(|m| m.is_file() && m.len() as i64 == d.received).unwrap_or(false);
+        let held_changed = if held { self.dl_held.insert(id) } else { self.dl_held.remove(&id) };
+        let changed = d.state != before || held_changed;
+        if changed {
+            log(&format!("download {id}: {} {}/{} {}", d.state, d.received, d.total, d.reason));
+        }
+        if matches!(d.state.as_str(), "done" | "cancelled" | "failed") {
             self.dl_ops.remove(&id);
             self.dl_started.remove(&id);
-            if let Some(i) = self.dl_hosts.iter().position(|(d, _)| *d == id) {
-                let (_, t) = self.dl_hosts.remove(i);
-                if let Some(v) = t.view {
-                    unsafe {
-                        let _ = v.ctrl.Close();
-                    }
-                }
-            }
+            self.dl_tabs.remove(&id);
+            self.dl_held.remove(&id);
+            self.release_dl_hosts();
         }
-        if state_changed {
-            store::save_downloads(&self.downloads);
+        // Saved when its state changes (not for every byte); shown at most 4 times a second.
+        if changed {
+            self.save_downloads();
             self.mark_all();
             self.push_downloads();
-        } else if self.dl_pushed.elapsed() >= Duration::from_millis(250) {
+        } else if event || self.dl_pushed.elapsed() >= Duration::from_millis(250) {
             self.mark_all();
             self.push_downloads();
         }
     }
 
-    fn download_json(&self) -> Vec<Value> {
+    fn poll_downloads(&mut self) {
+        let ids: Vec<u64> = self.dl_ops.keys().copied().collect();
+        if ids.is_empty() && self.dl_keep.is_empty() {
+            unsafe {
+                let _ = KillTimer(Some(self.msg_hwnd), win::TIMER_DL);
+            }
+            return;
+        }
+        for id in ids {
+            self.on_download_changed(id, false);
+        }
+        self.finish_kept();
+    }
+
+    /// Kept files: once the engine has removed its (cancelled) copy, the safe copy takes the
+    /// file's name. If the engine leaves its file in place, that file is the kept one.
+    fn finish_kept(&mut self) {
+        let mut i = 0;
+        while i < self.dl_keep.len() {
+            let (id, keep, fin, since) = self.dl_keep[i].clone();
+            if self.dl_ops.contains_key(&id) && since.elapsed() < Duration::from_secs(10) {
+                i += 1;
+                continue;
+            }
+            let ok = if !fin.exists() {
+                std::fs::rename(&keep, &fin).is_ok()
+            } else if since.elapsed() >= Duration::from_secs(3) {
+                let _ = std::fs::remove_file(&keep);
+                true
+            } else {
+                i += 1;
+                continue;
+            };
+            self.dl_keep.remove(i);
+            if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                if ok {
+                    d.state = "done".into();
+                    d.reason.clear();
+                    if let Ok(m) = std::fs::metadata(&fin) {
+                        d.received = m.len() as i64;
+                        d.total = d.received;
+                    }
+                } else {
+                    d.state = "failed".into();
+                    d.reason = "Couldn\u{2019}t keep the file".into();
+                }
+            }
+            self.save_downloads();
+            self.mark_all();
+            self.push_downloads();
+        }
+    }
+
+    /// Closes the hidden pages whose downloads have all ended.
+    fn release_dl_hosts(&mut self) {
+        let live: HashSet<u64> = self.dl_ops.keys().filter_map(|id| self.dl_tabs.get(id).copied()).collect();
+        let mut i = 0;
+        while i < self.dl_hosts.len() {
+            if live.contains(&self.dl_hosts[i].1.id) {
+                i += 1;
+                continue;
+            }
+            let (_, t) = self.dl_hosts.remove(i);
+            if let Some(v) = t.view {
+                v.close();
+            }
+        }
+    }
+
+    /// Downloads still running (they stop if Searchable closes).
+    fn live_downloads(&self) -> usize {
+        self.downloads.iter().filter(|d| self.dl_ops.contains_key(&d.id) && (d.state == "progress" || d.state == "paused")).count()
+    }
+
+    /// Before Searchable closes (last window, or Quit) with downloads running: asks first.
+    /// Returns true when closing can go ahead now.
+    fn confirm_close(&mut self, wi: usize, all: bool) -> bool {
+        let live = self.live_downloads();
+        if live == 0 || self.quit_ok || !(all || self.windows.len() == 1) {
+            return true;
+        }
+        let w = &self.windows[wi];
+        let asking = matches!(w.pending, Some(Pending::Quit { .. })) || w.pending_queue.iter().any(|p| matches!(p, Pending::Quit { .. }));
+        if !asking {
+            let win = w.id;
+            self.windows[wi].pending_queue.push_back(Pending::Quit { win, all, count: live });
+            // A menu or panel makes way for the question (a page's own question goes first).
+            if !matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip | PopupKind::Box) {
+                self.hide_popup(wi);
+            }
+            self.next_pending(wi);
+        }
+        false
+    }
+
+    /// The download list as a window shows it (private downloads only in private windows).
+    fn download_json(&self, private: bool) -> Vec<Value> {
         self.downloads
             .iter()
+            .filter(|d| private || !d.private)
             .take(40)
             .map(|d| {
                 let name = std::path::Path::new(&d.path)
@@ -2050,14 +2334,15 @@ impl App {
                 };
                 let exists = d.state == "done" && std::path::Path::new(&d.path).exists();
                 json!({"id": d.id, "name": name, "state": d.state, "received": d.received, "total": d.total,
-                       "host": host_of(&d.url), "eta": eta, "exists": exists, "ts": d.ts})
+                       "host": host_of(&d.url), "eta": eta, "exists": exists, "ts": d.ts, "reason": d.reason, "held": self.dl_held.contains(&d.id)})
             })
             .collect()
     }
 
     /// Toolbar button: number of running downloads and their overall progress (-1: unknown).
-    fn download_badge(&self) -> Value {
-        let live: Vec<&store::Download> = self.downloads.iter().filter(|d| d.state == "progress" || d.state == "paused").collect();
+    fn download_badge(&self, private: bool) -> Value {
+        let live: Vec<&store::Download> =
+            self.downloads.iter().filter(|d| (private || !d.private) && (d.state == "progress" || d.state == "paused")).collect();
         if live.is_empty() {
             return Value::Null;
         }
@@ -2067,16 +2352,16 @@ impl App {
     }
 
     fn show_downloads(&mut self, wi: usize, anchor: (i32, i32)) {
-        let list = self.download_json();
+        let list = self.download_json(self.windows[wi].private);
         self.show_popup(wi, PopupKind::Downloads, json!({"width": 360, "dl": list}), anchor, true);
     }
 
     fn push_downloads(&mut self) {
         self.dl_pushed = Instant::now();
-        let list = self.download_json();
         for w in &self.windows {
             if w.popup.kind == PopupKind::Downloads {
                 if let Some(p) = &w.popup.view {
+                    let list = self.download_json(w.private);
                     wv::post_json(&p.wv, &json!({"t": "update", "dl": list}).to_string());
                 }
             }
@@ -2104,6 +2389,29 @@ impl App {
                 self.hide_popup(wi);
                 sys::shell_open(&sys::downloads_dir().to_string_lossy());
                 return;
+            }
+            "dlkeep" => {
+                // The held file is complete at its final name; a second name for it survives the
+                // engine deleting its copy when the held download is cancelled.
+                let Some(fin) = self.downloads.iter().find(|d| d.id == num).map(|d| PathBuf::from(&d.path)) else { return };
+                let Some(name) = fin.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+                let keep = fin.with_file_name(format!(".{name}.searchable-keep"));
+                let _ = std::fs::remove_file(&keep);
+                let saved = std::fs::hard_link(&fin, &keep).is_ok() || std::fs::copy(&fin, &keep).is_ok();
+                if !saved || !self.dl_held.contains(&num) {
+                    let _ = std::fs::remove_file(&keep);
+                    self.toast("Couldn\u{2019}t keep the file");
+                    return;
+                }
+                self.dl_keep.push((num, keep, fin, Instant::now()));
+                if let Some(op) = self.dl_ops.get(&num) {
+                    unsafe {
+                        let _ = op.Cancel();
+                    }
+                }
+                unsafe {
+                    SetTimer(Some(self.msg_hwnd), win::TIMER_DL, 1000, None);
+                }
             }
             "dlcancel" => {
                 if let Some(op) = self.dl_ops.get(&num) {
@@ -2156,7 +2464,7 @@ impl App {
             }
             _ => return,
         }
-        store::save_downloads(&self.downloads);
+        self.save_downloads();
         self.mark_all();
         self.push_downloads();
     }
@@ -2399,7 +2707,7 @@ impl App {
         let mut i = 0;
         while i < self.windows[wi].pending_queue.len() {
             let t = self.windows[wi].pending_queue[i].tab();
-            if self.ti(wi, t).is_none() {
+            if t != 0 && self.ti(wi, t).is_none() {
                 if let Some(p) = self.windows[wi].pending_queue.remove(i) {
                     p.resolve(false, &json!({"save": false}));
                 }
@@ -2411,7 +2719,7 @@ impl App {
             return;
         }
         let active = self.windows[wi].active;
-        let Some(pos) = self.windows[wi].pending_queue.iter().position(|p| p.tab() == active) else { return };
+        let Some(pos) = self.windows[wi].pending_queue.iter().position(|p| p.tab() == active || p.tab() == 0) else { return };
         let Some(p) = self.windows[wi].pending_queue.remove(pos) else { return };
         let tab = p.tab();
         let page_host = |u: &str| {
@@ -2466,6 +2774,16 @@ impl App {
                         "inputs": [{"id":"user","placeholder":"Username"},{"id":"pass","placeholder":"Password","password":true}],
                         "buttons": [{"id":"cancel","label":"Cancel"},{"id":"ok","label":"Sign in","primary":true,"accept":true}]})
                 }
+                Pending::Unresponsive(_) => {
+                    let who = page_host(&tab_url);
+                    json!({"icon":"info","title":"This page isn\u{2019}t responding","text": format!("{who} is busy or stuck. You can wait for it, or reload it (unsaved changes on it may be lost)."),
+                        "buttons": [{"id":"cancel","label":"Wait"},{"id":"ok","label":"Reload","primary":true,"accept":true}]})
+                }
+                Pending::Quit { count, .. } => {
+                    let what = if *count == 1 { "A download is".to_string() } else { format!("{count} downloads are") };
+                    json!({"icon":"download","title":"Close Searchable?","text": format!("{what} still running and will be canceled if you close Searchable now."),
+                        "buttons": [{"id":"cancel","label":"Keep downloading"},{"id":"ok","label":"Close anyway","primary":true,"accept":true}]})
+                }
                 Pending::External(_, a, _) => {
                     let uri = get_str(|s| a.Uri(s));
                     let scheme = uri.split(':').next().unwrap_or("").to_string();
@@ -2476,10 +2794,15 @@ impl App {
                 }
             }
         };
+        let passive = matches!(p, Pending::Permission(..) | Pending::External(..));
+        let mut b = b;
+        b["passive"] = json!(passive);
+        b["defaultCancel"] = json!(matches!(p, Pending::Quit { .. }));
         self.windows[wi].pending = Some(p);
         let width = 400.0;
         let anchor = self.box_anchor(wi, PopupKind::Box, width);
         self.show_popup(wi, PopupKind::Box, json!({"width": width, "box": b}), anchor, false);
+        self.windows[wi].popup.passive = passive;
     }
 
     /// Called whenever the popup is about to show something else or hide: unanswered page boxes
@@ -3064,13 +3387,23 @@ impl App {
             "card": self.settings.rounded_pages,
             "acct": acct,
             "uiH": self.ui_height(),
-            "dl": self.download_badge(),
+            "dl": self.download_badge(w.private),
             "side": match self.side(wi) { Some(true) => "left", Some(false) => "right", None => "" },
         });
         self.ui_post(wi, &state);
     }
 
     fn on_ui_msg(&mut self, wi: usize, v: Value) {
+        // Popups shown while handling this message answer the toolbar request numbered `seq`.
+        let id = self.windows[wi].id;
+        self.windows[wi].ui_seq_now = v["seq"].as_u64().unwrap_or(0);
+        self.on_ui_msg_inner(wi, v);
+        if let Some(wi) = self.wi(id) {
+            self.windows[wi].ui_seq_now = 0;
+        }
+    }
+
+    fn on_ui_msg_inner(&mut self, wi: usize, v: Value) {
         let c = v["c"].as_str().unwrap_or("");
         let hwnd = self.windows[wi].hwnd;
         match c {
@@ -3201,11 +3534,20 @@ impl App {
             "bmMove" => {
                 // Drag-reorder in the bar/sidebar: put `url` before `before` (or at the end).
                 let url = v["url"].as_str().unwrap_or("").to_string();
-                let before = v["before"].as_str().map(String::from);
+                // Before a folder: before that folder's first bookmark (folders sit where their
+                // first bookmark is).
+                let before = v["before"].as_str().map(String::from).or_else(|| {
+                    let f = format!("Bookmarks bar / {}", v["beforeFolder"].as_str()?);
+                    let deeper = format!("{f} / ");
+                    self.bookmarks.items.iter().find(|b| b.folder == f || b.folder.starts_with(&deeper)).map(|b| format!("\u{0}folder:{}", b.url))
+                });
                 if let Some(from) = self.bookmarks.items.iter().position(|b| b.url == url && (b.folder.is_empty() || b.folder == "Bookmarks bar")) {
                     let item = self.bookmarks.items.remove(from);
                     let to = before
-                        .and_then(|b| self.bookmarks.items.iter().position(|x| x.url == b && (x.folder.is_empty() || x.folder == "Bookmarks bar")))
+                        .and_then(|b| match b.strip_prefix("\u{0}folder:") {
+                            Some(fu) => self.bookmarks.items.iter().position(|x| x.url == fu && x.folder.starts_with("Bookmarks bar / ")),
+                            None => self.bookmarks.items.iter().position(|x| x.url == b && (x.folder.is_empty() || x.folder == "Bookmarks bar")),
+                        })
                         .unwrap_or_else(|| {
                             self.bookmarks.items.iter().rposition(|x| x.folder.is_empty() || x.folder == "Bookmarks bar").map(|i| i + 1).unwrap_or(self.bookmarks.items.len())
                         });
@@ -3302,7 +3644,7 @@ impl App {
                 let y = v["y"].as_f64().unwrap_or(0.0);
                 let width = v["w"].as_f64().unwrap_or(400.0);
                 let t0 = Instant::now();
-                let (items, auto) = self.suggestions(&text);
+                let (items, auto) = self.suggestions(&text, v["noAuto"].as_bool().unwrap_or(false));
                 log(&format!("suggest {:?} in {}us", text, t0.elapsed().as_micros()));
                 let anchor = self.ui_to_screen(wi, x, y);
                 {
@@ -3408,7 +3750,11 @@ impl App {
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 }
             },
-            "close" => self.close_window(wi),
+            "close" => {
+                if self.confirm_close(wi, false) {
+                    self.close_window(wi);
+                }
+            }
             _ => {}
         }
     }
@@ -3434,6 +3780,20 @@ impl App {
         if kind != self.windows[wi].popup.kind {
             self.popup_closing(wi);
             self.windows[wi].popup.watched = false;
+        }
+        {
+            // Keep the toolbar's idea of the open menu right: a menu it opened that is replaced
+            // by something it did not ask for (find bar, page dialog...) counts as closed.
+            let seq_now = self.windows[wi].ui_seq_now;
+            let p = &self.windows[wi].popup;
+            let continuing = seq_now == 0 && kind == p.kind && p.visible;
+            let old = p.ui_seq;
+            let new_seq = if seq_now != 0 { seq_now } else if continuing { old } else { 0 };
+            if old != 0 && new_seq == 0 && p.visible {
+                self.ui_post(wi, &json!({"t": "popupClosed", "kind": "menu", "seq": old}));
+            }
+            self.windows[wi].popup.ui_seq = new_seq;
+            self.windows[wi].popup.passive = false;
         }
         let dark = is_dark();
         let scale = win::dpi_scale(self.windows[wi].hwnd);
@@ -3498,7 +3858,8 @@ impl App {
                 }
             }
             // Boxes with text fields take keyboard focus; menus and suggestions never steal it.
-            let activate = matches!(p.kind, PopupKind::BookmarkBox | PopupKind::AccountEdit | PopupKind::Box | PopupKind::Find | PopupKind::Print);
+            let activate = matches!(p.kind, PopupKind::BookmarkBox | PopupKind::AccountEdit | PopupKind::Find | PopupKind::Print)
+                || (p.kind == PopupKind::Box && !p.passive);
             let ex = GetWindowLongW(p.hwnd, GWL_EXSTYLE) as u32;
             let want = if activate { ex & !WS_EX_NOACTIVATE.0 } else { ex | WS_EX_NOACTIVATE.0 };
             if want != ex {
@@ -3549,8 +3910,9 @@ impl App {
             _ => "menu",
         };
         // A tooltip going away is not a menu closing (the toolbar may have just opened one).
+        let seq = std::mem::take(&mut self.windows[wi].popup.ui_seq);
         if was != PopupKind::Tip {
-            self.ui_post(wi, &json!({"t": "popupClosed", "kind": kind}));
+            self.ui_post(wi, &json!({"t": "popupClosed", "kind": kind, "seq": seq}));
         }
         if std::mem::take(&mut self.windows[wi].popup.active) {
             let hwnd = self.windows[wi].hwnd;
@@ -3562,18 +3924,28 @@ impl App {
         self.windows[wi].popup.watched = false;
         self.update_esc();
         let active = self.windows[wi].active;
-        if self.windows[wi].pending.is_none() && self.windows[wi].pending_queue.iter().any(|p| p.tab() == active) {
+        if self.windows[wi].pending.is_none() && self.windows[wi].pending_queue.iter().any(|p| p.tab() == active || p.tab() == 0) {
             let id = self.windows[wi].id;
             defer(move || dispatch(Ev::Command(id, Cmd::NextPending)));
         }
     }
 
-    /// Esc in a page goes to Searchable while one of its menus or the Glance is open.
+    /// Esc in a page goes to Searchable while that page's window shows one of its menus or is
+    /// in F11 full screen, and in the Glance.
     fn update_esc(&self) {
-        let menu = self.windows.iter().any(|w| {
-            w.popup.visible && matches!(w.popup.kind, PopupKind::Menu | PopupKind::Context | PopupKind::Downloads | PopupKind::TabMenu(_) | PopupKind::Accounts)
-        });
-        ESC_WANTED.with(|e| e.set(menu || self.glance.is_some()));
+        let mut set = HashSet::new();
+        for w in &self.windows {
+            let menu = w.popup.visible
+                && matches!(w.popup.kind, PopupKind::Menu | PopupKind::Context | PopupKind::Downloads | PopupKind::TabMenu(_) | PopupKind::Accounts);
+            let fs = w.fs.as_ref().map(|f| !f.html).unwrap_or(false);
+            if menu || fs {
+                set.insert(w.active);
+            }
+        }
+        if let Some(g) = &self.glance {
+            set.insert(g.tab.id);
+        }
+        ESC_TABS.with(|e| *e.borrow_mut() = set);
     }
 
     fn on_popup_msg(&mut self, wi: usize, v: Value) {
@@ -3597,12 +3969,44 @@ impl App {
             "boxBtn" => {
                 let accept = v["accept"].as_bool().unwrap_or(false);
                 let values = v["values"].clone();
-                if let Some(p) = self.windows[wi].pending.take() {
+                let p = self.windows[wi].pending.take();
+                let quit = match &p {
+                    Some(Pending::Quit { win, all, .. }) => Some((*win, *all)),
+                    _ => None,
+                };
+                let reload = match &p {
+                    Some(Pending::Unresponsive(t)) if accept => Some(*t),
+                    _ => None,
+                };
+                if let Some(t) = reload {
+                    if let Some(v) = self.find(0, t).and_then(|(w, i)| self.windows[w].tabs[i].view.clone()) {
+                        unsafe {
+                            let _ = v.wv.Reload();
+                        }
+                    }
+                }
+                if let Some(p) = p {
                     p.resolve(accept, &values);
                 }
                 // The next waiting request (if any) is shown by hide_popup.
                 self.hide_popup(wi);
                 self.focus_content(wi);
+                if let (Some((win, all)), true) = (quit, accept) {
+                    // Running downloads end with Searchable: record that before closing.
+                    self.quit_ok = true;
+                    let live: Vec<u64> = self.dl_ops.keys().copied().collect();
+                    for d in self.downloads.iter_mut().filter(|d| live.contains(&d.id)) {
+                        d.state = "cancelled".into();
+                        d.reason = "Stopped when Searchable closed".into();
+                    }
+                    self.save_downloads();
+                    if all {
+                        self.quit();
+                    } else if let Some(wi) = self.wi(win) {
+                        self.close_window(wi);
+                    }
+                    return;
+                }
             }
             "findText" => {
                 let text = v["text"].as_str().unwrap_or("").to_string();
@@ -3652,7 +4056,8 @@ impl App {
                     self.download_action(wi, &id);
                     return;
                 }
-                if !keep {
+                // A folder opens in place of the menu it was picked from.
+                if !keep && !id.starts_with("bmfolder:") {
                     self.hide_popup(wi);
                 }
                 self.run_menu(wi, &id, kind);
@@ -3903,6 +4308,8 @@ impl App {
             self.settings.theme = theme.to_string();
             self.settings.save();
             self.apply_theme();
+            let p = self.settings_payload();
+            self.pages(&p);
             return;
         }
         match id {
@@ -3932,13 +4339,19 @@ impl App {
                 self.open_tab_as(wi, "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fwww.google.com%2F", &p);
             }
             "acctManage" => self.open_internal(wi, "settings", "#accounts"),
-            "exit" => self.quit(),
+            "exit" => {
+                if self.confirm_close(wi, true) {
+                    self.quit();
+                }
+            }
             _ => {}
         }
     }
 
     /// Address bar suggestions: (items, inline autocompletion).
-    fn suggestions(&self, text: &str) -> (Vec<Value>, Option<String>) {
+    /// Address bar suggestions. With `no_auto` (the user deleted text or edits in the middle),
+    /// nothing is completed, so the first row is what was typed.
+    fn suggestions(&self, text: &str, no_auto: bool) -> (Vec<Value>, Option<String>) {
         let t = text.trim();
         if t.is_empty() {
             return (Vec::new(), None);
@@ -3953,8 +4366,9 @@ impl App {
         };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let auto = ranked.autocomplete.clone();
-        match &ranked.autocomplete {
+        let autocomplete = if no_auto { None } else { ranked.autocomplete.clone() };
+        let auto = autocomplete.clone();
+        match &autocomplete {
             // The page the autocompletion leads to comes first, so Enter opens it.
             Some((_, url)) => {
                 let top = ranked.matches.iter().find(|m| &m.url == url);
@@ -4089,7 +4503,9 @@ impl App {
         }
         let profile = t.profile.clone();
         t.creating = true;
-        let _ = wv::create_controller(&env, hwnd, &profile, private, move |c| dispatch(Ev::TabCreated(win, tab, c)));
+        t.view_no = t.view_no.wrapping_add(1);
+        let view_no = t.view_no;
+        let _ = wv::create_controller(&env, hwnd, &profile, private, move |c| dispatch(Ev::TabCreated(win, tab, view_no, c)));
     }
 
     /// Content area (below the toolbar) in client pixels.
@@ -4111,7 +4527,7 @@ impl App {
         t.creating = true;
         t.profile = profile.clone();
         self.windows[wi].spare = Some(t);
-        let _ = wv::create_controller(&env, hwnd, &profile, private, move |c| dispatch(Ev::TabCreated(win, id, c)));
+        let _ = wv::create_controller(&env, hwnd, &profile, private, move |c| dispatch(Ev::TabCreated(win, id, 0, c)));
     }
 
     fn on_spare_created(&mut self, wi: usize, ctrl: Option<ICoreWebView2Controller>) {
@@ -4173,7 +4589,7 @@ impl App {
         t.creating = true;
         t.profile = profile.clone();
         self.windows[wi].prerender = Some(t);
-        let _ = wv::create_controller(&env, hwnd, &profile, false, move |c| dispatch(Ev::TabCreated(win, id, c)));
+        let _ = wv::create_controller(&env, hwnd, &profile, false, move |c| dispatch(Ev::TabCreated(win, id, 0, c)));
     }
 
     fn on_prerender_created(&mut self, wi: usize, ctrl: Option<ICoreWebView2Controller>) {
@@ -4288,7 +4704,7 @@ impl App {
         }
     }
 
-    fn on_tab_created(&mut self, win: u64, tab: u64, ctrl: Option<ICoreWebView2Controller>) {
+    fn on_tab_created(&mut self, win: u64, tab: u64, view_no: u32, ctrl: Option<ICoreWebView2Controller>) {
         if let Some(wi) = self.wi(win) {
             if self.windows[wi].spare.as_ref().map(|t| t.id == tab).unwrap_or(false) {
                 self.on_spare_created(wi, ctrl);
@@ -4307,9 +4723,24 @@ impl App {
             }
             return;
         };
+        // A view asked for before an account switch/removal (or that lost a race) is not this
+        // tab's any more.
+        if self.windows[wi].tabs[ti].view_no != view_no || self.windows[wi].tabs[ti].view.is_some() {
+            if let Some(c) = ctrl {
+                unsafe {
+                    let _ = c.Close();
+                }
+            }
+            return;
+        }
         self.windows[wi].tabs[ti].creating = false;
         log(&format!("tab created: {}", ctrl.is_some()));
         let Some(ctrl) = ctrl else { return };
+        // The tab moved to another window while its view was being made.
+        let win = self.windows[wi].id;
+        unsafe {
+            let _ = ctrl.SetParentWindow(self.windows[wi].hwnd);
+        }
         let Ok(webview) = (unsafe { ctrl.CoreWebView2() }) else { return };
         let Some(env) = self.env.clone() else { return };
         let private = self.windows[wi].private;
@@ -4355,6 +4786,15 @@ impl App {
     fn activate_tab(&mut self, wi: usize, tab: u64) {
         let Some(ti) = self.ti(wi, tab) else { return };
         let prev = self.windows[wi].active;
+        if prev != tab && self.windows[wi].fs.as_ref().map(|f| f.html).unwrap_or(false) {
+            // The page in front was showing a video (etc.) full screen.
+            if let Some(v) = self.windows[wi].tabs.iter().find(|t| t.id == prev).and_then(|t| t.view.as_ref()) {
+                unsafe {
+                    let _ = v.wv.ExecuteScript(w!("document.exitFullscreen&&document.fullscreenElement&&document.exitFullscreen()"), None);
+                }
+            }
+            self.exit_fs(wi);
+        }
         if prev != tab && self.glance.as_ref().map(|g| g.win == self.windows[wi].id).unwrap_or(false) {
             self.close_glance();
         }
@@ -4417,10 +4857,17 @@ impl App {
         }
         self.session_dirty = true;
         self.mark(wi);
+        self.update_esc();
     }
 
     fn close_tab(&mut self, wi: usize, tab: u64) {
         let Some(ti) = self.ti(wi, tab) else { return };
+        if self.windows[wi].active == tab && self.windows[wi].fs.as_ref().map(|f| f.html).unwrap_or(false) {
+            self.exit_fs(wi);
+        }
+        if self.windows[wi].tabs.len() == 1 && !self.confirm_close(wi, false) {
+            return;
+        }
         // Questions from this page go away with it.
         if self.windows[wi].pending.as_ref().map(|p| p.tab() == tab).unwrap_or(false) {
             self.hide_popup(wi);
@@ -4448,7 +4895,18 @@ impl App {
                 let _ = d.Complete();
             }
         }
-        if let Some(v) = &t.view {
+        let opener = t.opener;
+        // Closing the page would cancel a download it is running: it stays alive, hidden.
+        let downloading = self.dl_ops.keys().any(|id| self.dl_tabs.get(id) == Some(&tab));
+        if downloading && t.view.is_some() {
+            if let Some(v) = &t.view {
+                unsafe {
+                    let _ = v.ctrl.SetIsVisible(false);
+                }
+            }
+            let wid = self.windows[wi].id;
+            self.dl_hosts.push((wid, t));
+        } else if let Some(v) = &t.view {
             v.close();
         }
         if self.windows[wi].tabs.is_empty() {
@@ -4456,8 +4914,7 @@ impl App {
             return;
         }
         if self.windows[wi].active == tab {
-            let next = t
-                .opener
+            let next = opener
                 .and_then(|o| self.ti(wi, o))
                 .unwrap_or_else(|| ti.min(self.windows[wi].tabs.len() - 1));
             let id = self.windows[wi].tabs[next].id;
@@ -4496,7 +4953,19 @@ impl App {
             Ok(w8) => (get_bool(|b| unsafe { w8.IsDocumentPlayingAudio(b) }), get_bool(|b| unsafe { w8.IsMuted(b) })),
             Err(_) => (false, false),
         };
-        if !favicon.is_empty() && !self.windows[wi].private && favicon.starts_with("http") {
+        let stale = {
+            let t = &self.windows[wi].tabs[ti];
+            !t.stale_icon.is_empty() && favicon == t.stale_icon
+        };
+        if stale {
+            // Remembered from such a page before this check existed: forget it.
+            let host = host_of(&url);
+            if self.favicons.get(&host) == Some(&favicon) {
+                self.favicons.remove(&host);
+                self.favicons_dirty = true;
+            }
+        }
+        if !favicon.is_empty() && !stale && !is_internal(&url) && !self.windows[wi].private && favicon.starts_with("http") {
             let host = host_of(&url);
             if !host.is_empty() && self.favicons.get(&host) != Some(&favicon) {
                 self.favicons.insert(host, favicon.clone());
@@ -4510,8 +4979,12 @@ impl App {
         t.title = title;
         t.back = back;
         t.fwd = fwd;
-        // The engine keeps reporting the previous site's icon on Searchable's own pages.
-        t.favicon = if !is_internal(&t.url) && (favicon.starts_with("http") || favicon.starts_with("data:")) { favicon } else { String::new() };
+        // The engine keeps reporting the previous site's icon on Searchable's own pages and on
+        // pages without an icon.
+        if !stale {
+            t.stale_icon.clear();
+        }
+        t.favicon = if !is_internal(&t.url) && !stale && (favicon.starts_with("http") || favicon.starts_with("data:")) { favicon } else { String::new() };
         t.audible = audible;
         t.muted = muted;
     }
@@ -4560,6 +5033,9 @@ impl App {
                 let _ = v.wv.Reload();
             }
         }
+        // Open Settings pages must not keep (and later save back) the old list.
+        let p = self.settings_payload();
+        self.pages(&p);
         self.mark(wi);
     }
 
@@ -4609,6 +5085,14 @@ impl App {
     fn tick(&mut self) {
         let sleep = Duration::from_secs(self.settings.sleep_minutes as u64 * 60);
         let discard = Duration::from_secs(self.settings.discard_minutes as u64 * 60);
+        // Unloading would lose something: a running download, a question the page is waiting
+        // on, or text typed into the page.
+        let busy: HashSet<u64> = self
+            .dl_ops
+            .keys()
+            .filter_map(|id| self.dl_tabs.get(id).copied())
+            .chain(self.windows.iter().flat_map(|w| w.pending.iter().chain(w.pending_queue.iter()).map(|p| p.tab())))
+            .collect();
         for wi in 0..self.windows.len() {
             let win = self.windows[wi].id;
             let active = self.windows[wi].active;
@@ -4619,7 +5103,7 @@ impl App {
                 }
                 let idle = t.last_active.elapsed();
                 let Some(v) = t.view.clone() else { continue };
-                if self.settings.discard_minutes > 0 && idle >= discard {
+                if self.settings.discard_minutes > 0 && idle >= discard && !busy.contains(&t.id) && !t.form_dirty {
                     // Fully unload; the page reloads when the tab is opened again.
                     v.close();
                     t.view = None;
@@ -4767,6 +5251,12 @@ impl App {
             }
             Cmd::Find => self.show_find(wi),
             Cmd::NextPending => self.next_pending(wi),
+            Cmd::ToggleBookmarks => {
+                let on = !self.settings.bookmarks_bar;
+                self.apply_setting("bookmarks_bar", &json!(on));
+                let p = self.settings_payload();
+                self.pages(&p);
+            }
             Cmd::Print => self.show_print(wi),
             Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => {
                 if let Some(v) = self.active_view(wi) {
@@ -4905,6 +5395,10 @@ impl App {
             }
             if v["print"] == true && self.windows[wi].active == self.windows[wi].tabs[ti].id {
                 self.show_print(wi);
+                return;
+            }
+            if v["dirty"] == true {
+                self.windows[wi].tabs[ti].form_dirty = true;
                 return;
             }
             if let Some(u) = v["glance"].as_str() {
@@ -5232,6 +5726,7 @@ impl App {
             "rounded_pages" => s.rounded_pages = value.as_bool().unwrap_or(true),
             "tab_site_names" => s.tab_site_names = value.as_bool().unwrap_or(true),
             "glance" => s.glance = value.as_bool().unwrap_or(true),
+            "smartscreen" => s.smartscreen = value.as_bool().unwrap_or(true),
             "bookmarks_side" => {
                 let v = value.as_str().unwrap_or("left");
                 s.bookmarks_side = if matches!(v, "left" | "right" | "top") { v.into() } else { "left".into() };
@@ -5263,9 +5758,10 @@ impl App {
                 }
                 self.mark_all();
             }
+            "tab_site_names" => self.mark_all(),
             "passwords" | "autofill" => {
                 for w in &self.windows {
-                    for t in &w.tabs {
+                    for t in w.tabs.iter().chain(w.spare.iter()).chain(w.prerender.iter()) {
                         if let Some(v) = &t.view {
                             unsafe {
                                 if let Ok(s4) = v.wv.Settings().and_then(|s| s.cast::<ICoreWebView2Settings4>()) {
@@ -5278,6 +5774,18 @@ impl App {
                 }
             }
             "tracking" => self.apply_profile_theme(),
+            "smartscreen" => {
+                let on = self.settings.smartscreen;
+                for w in &self.windows {
+                    for t in w.tabs.iter().chain(w.spare.iter()) {
+                        if let Some(s8) = t.view.as_ref().and_then(|v| unsafe { v.wv.Settings() }.ok()).and_then(|s| s.cast::<ICoreWebView2Settings8>().ok()) {
+                            unsafe {
+                                let _ = s8.SetIsReputationCheckingRequired(on);
+                            }
+                        }
+                    }
+                }
+            }
             "bookmarks_bar" | "rounded_pages" | "bookmarks_side" => {
                 for wi in 0..self.windows.len() {
                     self.layout(wi);
@@ -5295,6 +5803,7 @@ impl App {
         if on("history") {
             self.history.clear();
             self.history.save_if_dirty();
+            store::forget_backup("history.json");
             kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0;
         }
         if on("cookies") {
@@ -5305,6 +5814,11 @@ impl App {
         }
         if on("downloads") {
             kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0;
+            // Searchable's own list too (running downloads stay).
+            let live: HashSet<u64> = self.dl_ops.keys().copied().collect();
+            self.downloads.retain(|d| live.contains(&d.id));
+            self.save_downloads();
+            self.push_downloads();
         }
         if on("passwords") {
             kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE.0;
@@ -5360,7 +5874,8 @@ impl App {
         }
         self.broadcast(INTERNAL_SCHEME, &json!({"t": "theme", "dark": dark}));
         for w in &self.windows {
-            if let Some(v) = w.spare.as_ref().and_then(|t| t.view.as_ref()) {
+            let views = w.spare.as_ref().and_then(|t| t.view.as_ref()).into_iter().chain(w.popup.view.as_ref());
+            for v in views {
                 wv::post_json(&v.wv, &json!({"t": "theme", "dark": dark}).to_string());
             }
         }
@@ -5651,6 +6166,7 @@ impl App {
                     }
                 }
                 t.creating = false;
+                t.view_no = t.view_no.wrapping_add(1);
                 t.profile = id.clone();
                 t.pending_url = Some(url);
                 t.suspended = false;
@@ -5715,6 +6231,7 @@ impl App {
                     v.close();
                 }
                 t.creating = false;
+                t.view_no = t.view_no.wrapping_add(1);
                 t.profile = "main".into();
                 t.pending_url = Some(if t.url.is_empty() { NEWTAB_URL.to_string() } else { t.url.clone() });
                 if t.id == active {
@@ -5761,6 +6278,9 @@ impl App {
     fn take_tab_out(&mut self, wi: usize, tab: u64) -> Option<Tab> {
         let ti = self.ti(wi, tab)?;
         let was_active = self.windows[wi].active == tab;
+        if was_active && self.windows[wi].fs.as_ref().map(|f| f.html).unwrap_or(false) {
+            self.exit_fs(wi);
+        }
         let mut t = self.windows[wi].tabs.remove(ti);
         t.opener = None;
         if let Some(v) = &t.view {
@@ -6416,6 +6936,13 @@ impl App {
                 }
                 return;
             }
+            if let Some(spec) = args.iter().find_map(|a| a.strip_prefix("--pagescript=")) {
+                // url|output-file: what the blocker injects into that page.
+                if let Some((url, out)) = spec.split_once('|') {
+                    let _ = std::fs::write(out, blocker::page_script(url).unwrap_or_default());
+                }
+                return;
+            }
             if let Some(path) = args.iter().find_map(|a| a.strip_prefix("--pdf=")) {
                 if let Some(wi) = self.windows.len().checked_sub(1) {
                     self.print_now(wi, &json!({"backgrounds": true}), Some(PathBuf::from(path)));
@@ -6475,8 +7002,11 @@ impl App {
                     "windows": wins, "history": self.history.items.len(), "bookmarks": self.bookmarks.items.len(),
                     "settings": self.settings, "profiles": self.profiles, "exts": self.ext_list_json(),
                     "extQueue": self.ext_queue.len(), "extInstalling": self.ext_installing, "dark": is_dark(),
-                    "downloads": self.download_json(),
+                    "downloads": self.download_json(true),
                     "glance": self.glance.as_ref().map(|g| json!({"url": g.tab.url, "view": g.tab.view.is_some()})),
+                    "engineDownloadDialog": self.windows.iter().flat_map(|w| w.tabs.iter()).filter_map(|t| t.view.as_ref())
+                        .filter_map(|v| v.wv.cast::<ICoreWebView2_9>().ok())
+                        .any(|w9| get_bool(|b| unsafe { w9.IsDefaultDownloadDialogOpen(b) })),
                 });
                 let _ = std::fs::write(path, serde_json::to_vec_pretty(&dump).unwrap_or_default());
                 return;
@@ -6639,6 +7169,34 @@ fn site_root(host: &str) -> &str {
     let keep = if n >= 3 && SECOND.contains(&labels[n - 2]) && labels[n - 1].len() == 2 { 3 } else { 2 };
     let skip: usize = labels[..n - keep].iter().map(|l| l.len() + 1).sum();
     &host[skip..]
+}
+
+/// A failed download's reason, in words.
+fn download_reason(r: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> &'static str {
+    match r {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY => "Blocked by Windows security",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE => "Not enough disk space",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED => "No permission to save here",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG => "File name too long",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE => "File too large",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED => "No internet connection",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT => "Network timeout",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST => "Network error",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN => {
+            "The site refused it"
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN => "Stopped when Searchable closed",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED => "Interrupted",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE => "",
+        r if (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED.0..=COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT.0).contains(&r.0) => {
+            "The site had a problem"
+        }
+        _ => "Couldn\u{2019}t save the file",
+    }
 }
 
 /// Link addresses in the status bubble: without "https://", decoded where readable.
@@ -6820,6 +7378,9 @@ fn setup_tab_webview(
         if let Ok(s6) = s.cast::<ICoreWebView2Settings6>() {
             let _ = s6.SetIsSwipeNavigationEnabled(true);
         }
+        if let Ok(s8) = s.cast::<ICoreWebView2Settings8>() {
+            let _ = s8.SetIsReputationCheckingRequired(settings.smartscreen);
+        }
         if let Ok(w9) = webview.cast::<ICoreWebView2_9>() {
             let _ = w9.SetDefaultDownloadDialogCornerAlignment(COREWEBVIEW2_DEFAULT_DOWNLOAD_DIALOG_CORNER_ALIGNMENT_TOP_RIGHT);
         }
@@ -6887,6 +7448,11 @@ fn setup_tab_webview(
                         let _ = a.WebErrorStatus(&mut st);
                         let src = wv::source(s);
                         let attempted = top4.borrow().clone();
+                        // A load that didn't replace the page (a download, a 204, Stop, mailto:):
+                        // requests from the page on screen are judged by its own address again.
+                        if !src.is_empty() && strip_fragment(&src) != attempted && (src.starts_with("http") || src.starts_with("about:")) {
+                            *top4.borrow_mut() = strip_fragment(&src);
+                        }
                         // The server answered (e.g. its own 404 page, or a page that stopped itself):
                         // that is the page to show.
                         let mut http = 0i32;

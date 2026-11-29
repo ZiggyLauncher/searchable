@@ -55,12 +55,14 @@ fn icon_links(html: &str) -> Vec<(i32, String)> {
     let head_end = lower.find("</head>").unwrap_or(lower.len());
     let mut out = Vec::new();
     let mut pos = 0;
-    while let Some(i) = lower[pos..head_end].find("<link") {
+    while pos < head_end {
+        let Some(i) = lower[pos..head_end].find("<link") else { break };
         let start = pos + i;
-        let Some(len) = lower[start..].find('>') else { break };
+        // The tag must end inside the head (a broken tag can't run on into the body).
+        let Some(len) = lower[start..head_end].find('>') else { break };
         let tag = &html[start..start + len];
         let tag_l = &lower[start..start + len];
-        pos = start + len;
+        pos = start + len + 1;
         let rel = attr(tag, tag_l, "rel").to_ascii_lowercase();
         if !rel.split_whitespace().any(|r| r == "icon" || r == "apple-touch-icon" || r == "apple-touch-icon-precomposed") {
             continue;
@@ -112,10 +114,16 @@ fn attr(tag: &str, tag_l: &str, name: &str) -> String {
         };
         let end = match q {
             Some(c) => body.find(c).unwrap_or(body.len()),
-            None => body.find(|c: char| c.is_whitespace() || c == '>' || c == '/').unwrap_or(body.len()),
+            // Unquoted: up to a space (paths like /favicon.ico keep their slashes).
+            None => body.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(body.len()),
         };
         let _ = off;
-        return body[..end].trim().to_string();
+        let mut v = body[..end].trim();
+        // `href=x/>`: the slash closing the tag is not part of the value.
+        if q.is_none() && end == body.len() && v.len() > 1 && v.ends_with('/') {
+            v = &v[..v.len() - 1];
+        }
+        return v.to_string();
     }
     String::new()
 }
@@ -190,6 +198,16 @@ mod tests {
         assert_eq!(v[0].1, "/i32.png");
         assert!(v.iter().any(|x| x.1 == "fav.ico"));
         assert!(!v.iter().any(|x| x.1 == "late.png"));
+    }
+
+    #[test]
+    fn broken_tags_are_safe() {
+        // A <link> without its ">" before </head> must not crash the parser.
+        assert!(icon_links("<html><head><link rel=icon href=/a.ico</head><body>").is_empty());
+        assert!(icon_links("<link rel=icon href=x").is_empty());
+        assert_eq!(icon_links("<head><link rel=icon href=/b.png></head>")[0].1, "/b.png");
+        // Non-ASCII text before the tags.
+        assert_eq!(icon_links("<head><title>Ünïcødé – ✓</title><link rel=icon href=/c.png></head>")[0].1, "/c.png");
     }
 
     #[test]

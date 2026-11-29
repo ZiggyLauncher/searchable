@@ -134,7 +134,9 @@ pub fn all() -> Vec<Resource> {
             continue;
         }
         let aliases: Vec<&str> = names[1..].iter().map(|s| s.as_str()).collect();
-        out.push(text(&names[0], &aliases, "fn/javascript", body.trim()));
+        // "application/javascript": the engine only injects that (or templates); a resource
+        // that starts with a function is called with the filter's arguments.
+        out.push(text(&names[0], &aliases, "application/javascript", body.trim()));
     }
     out
 }
