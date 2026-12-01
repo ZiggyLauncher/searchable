@@ -88,11 +88,18 @@ pub fn open_external(url: &str) {
     }
 }
 
-/// Opens a file with its default app.
+/// Opens a file (or address) with its program. On its own thread: Windows may show a security
+/// prompt for a downloaded file inside the call, which must not freeze the browser.
 pub fn shell_open(path: &str) {
-    unsafe {
+    let path = path.to_string();
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
         ShellExecuteW(None, w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+        if com {
+            CoUninitialize();
+        }
+    });
 }
 
 /// Opens Explorer with the file selected (or its folder if it no longer exists).

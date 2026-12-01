@@ -298,10 +298,15 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
-    {
+    let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        // E.g. a full disk: no half-written temp file is left behind.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     let mut last = Ok(());
     for i in 0..12 {

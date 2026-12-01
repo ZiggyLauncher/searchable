@@ -9,8 +9,9 @@ use base64::Engine as _;
 use crate::bg::{self, BgMsg};
 
 /// Fetches icons one host at a time on a background thread; each result arrives as
-/// `BgMsg::Favicon` (None when the site has no usable icon).
-pub fn spawn_fetch(hosts: Vec<String>, user_agent: String) {
+/// `BgMsg::Favicon` (None when the site has no usable icon). A host may come with the address
+/// of its icon, already known from a visit: that is tried first.
+pub fn spawn_fetch(hosts: Vec<(String, Option<String>)>, user_agent: String) {
     if hosts.is_empty() {
         return;
     }
@@ -20,8 +21,8 @@ pub fn spawn_fetch(hosts: Vec<String>, user_agent: String) {
             .user_agent(user_agent)
             .build()
             .into();
-        for host in hosts {
-            let icon = fetch(&agent, &host);
+        for (host, known) in hosts {
+            let icon = known.as_deref().and_then(|u| image(&agent, u)).filter(|d| d.starts_with("data:")).or_else(|| fetch(&agent, &host));
             bg::send(BgMsg::Favicon { host, icon });
         }
     });
@@ -150,7 +151,7 @@ fn join(base: &str, href: &str) -> String {
     format!("{dir}{href}")
 }
 
-/// Downloads an icon and returns it as a data URL (or its address when it is large).
+/// Downloads an icon and returns it as a data URL (or its address when it is very large).
 fn image(agent: &ureq::Agent, url: &str) -> Option<String> {
     if let Some(d) = url.strip_prefix("data:") {
         return if d.starts_with("image/") { Some(url.to_string()) } else { None };
@@ -162,7 +163,7 @@ fn image(agent: &ureq::Agent, url: &str) -> Option<String> {
     if bytes.len() < 60 {
         return None;
     }
-    if bytes.len() > 24_000 {
+    if bytes.len() > 48_000 {
         return Some(url.to_string());
     }
     Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))

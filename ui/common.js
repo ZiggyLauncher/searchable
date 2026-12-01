@@ -77,14 +77,14 @@ function originOf(url) {
 }
 // Account avatar: chosen picture, else Google photo, else initial on the account color.
 function acctAvatar(a, size) {
-  const letter = esc(((a && (a.name || a.email)) || '?').trim().charAt(0).toUpperCase() || '?');
+  const letter = esc((Array.from(((a && (a.name || a.email)) || '?').trim())[0] || '?').toUpperCase());
   const src = a && (a.picture || a.photo);
   const color = (a && /^#[0-9a-f]{6}$/i.test(a.color || '')) ? a.color : '#6e6e73';
   const img = src ? '<img src="' + esc(src) + '" referrerpolicy="no-referrer" alt="" onerror="this.remove()">' : '';
   return '<span class="acct-av" style="width:' + size + 'px;height:' + size + 'px;font-size:' + Math.round(size * 0.44) + 'px;background:' + color + '"><span>' + letter + '</span>' + img + '</span>';
 }
 function avatar(url, title, icon) {
-  const letter = esc(((hostOf(url) || title || '?').trim()[0]) || '?');
+  const letter = esc(Array.from((hostOf(url) || title || '?').trim())[0] || '?');
   const o = originOf(url);
   const src = icon || (o ? o + '/favicon.ico' : '');
   const img = src ? `<img src="${esc(src)}" alt="" onerror="this.remove()" onload="this.parentNode.classList.add('has-img')">` : '';
@@ -110,6 +110,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const conv = (el) => {
     const t = el.getAttribute('title');
     if (t === null) return;
+    // Screen readers keep the name the tooltip had (icon-only buttons have no other).
+    if (t && !el.hasAttribute('aria-label')) el.setAttribute('aria-label', t);
     el.removeAttribute('title');
     if ((el.dataset.tip || '') === t) return;
     if (t) el.dataset.tip = t; else delete el.dataset.tip;

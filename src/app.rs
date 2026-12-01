@@ -39,11 +39,11 @@ const ZOOMS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1
 /// Injected into every web page: tells the browser when a link is opened with middle-click or
 /// Ctrl+click so the new tab opens in the background (like other browsers).
 const TAB_JS: &str = r#"(()=>{try{const w=window.chrome&&chrome.webview;if(!w||window.top!==window)return;
-const h=e=>{const a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a)return;
+const h=e=>{if(!e.isTrusted)return;const a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a)return;
 if(e.button===1||((e.ctrlKey||e.metaKey)&&e.button===0))w.postMessage({hint:'bg'});};
 addEventListener('auxclick',h,true);addEventListener('click',h,true);
 let typed=false;addEventListener('input',e=>{if(typed)return;const t=e.target;if(t&&(t.isContentEditable||/^(TEXTAREA|SELECT)$/.test(t.tagName)||(t.tagName==='INPUT'&&!/^(password|search|checkbox|radio|range|color|button|submit)$/i.test(t.type||'')))){typed=true;w.postMessage({dirty:true});}},true);
-addEventListener('click',e=>{if(!e.altKey||e.ctrlKey||e.shiftKey||e.metaKey||e.button!==0)return;const a=e.target&&e.target.closest&&e.target.closest('a[href]');
+addEventListener('click',e=>{if(!e.isTrusted||!e.altKey||e.ctrlKey||e.shiftKey||e.metaKey||e.button!==0)return;const a=e.target&&e.target.closest&&e.target.closest('a[href]');
 if(!a||!/^https?:/i.test(a.href))return;e.preventDefault();e.stopImmediatePropagation();w.postMessage({glance:a.href});},true);
 const sn=()=>{try{const q=s=>{const e=document.querySelector(s);return e&&(e.content||'').replace(/\s+/g,' ').trim();};
 let n=q('meta[name="apple-mobile-web-app-title"]')||q('meta[name="application-name"]')||q('meta[property="og:site_name"]')||q('meta[name="og:site_name"]');
@@ -147,6 +147,8 @@ pub enum Ev {
     EngineDownloads(u64, u64),
     /// The real Chromium version under the engine ("" if it couldn't be read).
     ChromiumVersion(String),
+    /// A page's icon picture: window, tab, host, icon address, data URL ("" if none), keep it.
+    IconData(u64, u64, String, String, String, bool),
     DownloadChanged(u64, bool),
     ContextMenu(u64, u64, ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Deferral),
     StatusText(u64, String),
@@ -551,6 +553,14 @@ pub struct Tab {
     /// Icon the engine reported when this tab started loading another site: it keeps reporting
     /// it for pages without an icon of their own, so it is ignored until a different one comes.
     stale_icon: String,
+    /// The site `stale_icon` belongs to (on that site it is the page's own icon).
+    stale_site: String,
+    /// The site of the icon the tab shows.
+    icon_site: String,
+    /// When the page was last reloaded after its renderer crashed.
+    crash_reload: Option<Instant>,
+    /// The icon address whose picture `favicon` holds.
+    icon_uri: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -675,6 +685,10 @@ pub struct App {
     browser_version: String,
     /// The real Chromium version under the engine is known (or being read).
     chromium_known: bool,
+    /// Host -> the icon address its stored picture was made from (this session).
+    icon_src: HashMap<String, String>,
+    /// Icon pictures being read from the engine ("host address").
+    icon_asked: HashSet<String>,
     exts: Vec<(ICoreWebView2BrowserExtension, ExtEntry)>,
     ext_registry: HashMap<String, String>,
     lists_updated: u64,
@@ -698,6 +712,8 @@ pub struct App {
     quit_ok: bool,
     /// Downloads the engine holds for a decision (complete, but "can harm your computer").
     dl_held: HashSet<u64>,
+    /// Since when a download has looked held (it counts as held after 5 seconds).
+    dl_held_since: HashMap<u64, Instant>,
     /// Held downloads the user chose to keep: (id, safe copy, final path, when).
     dl_keep: Vec<(u64, PathBuf, PathBuf, Instant)>,
     find_hooked: HashMap<u64, ICoreWebView2Find>,
@@ -756,6 +772,10 @@ fn new_tab_state(id: u64, url: &str, title: &str) -> Tab {
         view_no: 0,
         form_dirty: false,
         stale_icon: String::new(),
+        stale_site: String::new(),
+        icon_site: String::new(),
+        crash_reload: None,
+        icon_uri: String::new(),
     }
 }
 
@@ -808,6 +828,8 @@ impl App {
             session_dirty: false,
             browser_version: String::new(),
             chromium_known: false,
+            icon_src: HashMap::new(),
+            icon_asked: HashSet::new(),
             exts: Vec::new(),
             ext_registry: store::load_ext_registry(),
             lists_updated: 0,
@@ -847,6 +869,7 @@ impl App {
             dl_tabs: HashMap::new(),
             quit_ok: false,
             dl_held: HashSet::new(),
+            dl_held_since: HashMap::new(),
             dl_keep: Vec::new(),
             find_hooked: HashMap::new(),
             glance: None,
@@ -1091,18 +1114,22 @@ impl App {
                     if !(uri.starts_with("data:") || uri == "about:blank") {
                         // The page on screen (t.url may already hold the new address).
                         let shown = t.view.as_ref().map(|v| wv::source(&v.wv)).filter(|u| !u.is_empty()).unwrap_or_else(|| t.url.clone());
-                        if site_root(&host_of(&uri)) != site_root(&host_of(&shown)) {
+                        // Only a web page replaces the page (mailto:, tel: and app links don't).
+                        let web = uri.starts_with("https://") || uri.starts_with("http://");
+                        if web && site_root(&host_of(&uri)) != site_root(&host_of(&shown)) {
                             t.favicon.clear();
+                            // The engine may keep reporting the icon it has now on the next page:
+                            // that icon, and the site it belongs to.
                             t.stale_icon = t
                                 .view
                                 .as_ref()
                                 .and_then(|v| v.wv.cast::<ICoreWebView2_15>().ok())
                                 .map(|w15| get_str(|p| unsafe { w15.FaviconUri(p) }))
                                 .unwrap_or_default();
+                            t.stale_site = t.icon_site.clone();
                         }
                         t.url = uri;
                     }
-                    t.form_dirty = false;
                     t.nav_start = Some(Instant::now());
                     if let Some(v) = &t.view {
                         if let Ok(c2) = v.ctrl.cast::<ICoreWebView2Controller2>() {
@@ -1129,6 +1156,9 @@ impl App {
                         log(&format!("load {}ms ok={} blocked={} {}", start.elapsed().as_millis(), ok, t.blocked.get(), t.url));
                     }
                     if ok {
+                        // A new page replaced the one with typed text (a download, Stop or a
+                        // 204 answer leave the page - and its text - as it was).
+                        self.windows[wi].tabs[ti].form_dirty = false;
                         self.record_history(wi, ti);
                         let host = host_of(&self.windows[wi].tabs[ti].url);
                         if host == "google.com" || host.ends_with(".google.com") || host == "accounts.youtube.com" {
@@ -1141,6 +1171,37 @@ impl App {
                 }
             }
             Ev::DownloadStarted(win, tab, op) => self.on_download_started(win, tab, op),
+            Ev::IconData(win, tab, host, src, data, keep) => {
+                // A picture the engine couldn't give stays "asked" (not asked again this session).
+                if data.is_empty() {
+                    return;
+                }
+                self.icon_asked.remove(&format!("{host} {src}"));
+                if let Some((wi, ti)) = self.find(win, tab) {
+                    let t = &mut self.windows[wi].tabs[ti];
+                    if host_of(&t.url) == host && !t.favicon.is_empty() {
+                        t.favicon = data.clone();
+                        t.icon_uri = src.clone();
+                        self.mark(wi);
+                    }
+                }
+                // The site's stored icon is learned once a session: sites that keep changing
+                // their icon (unread counts) don't rewrite it, or redraw the bookmarks, each time.
+                let stored = self.favicons.get(&host).map(|d| d.starts_with("data:")).unwrap_or(false);
+                if keep && (!stored || !self.icon_src.contains_key(&host)) {
+                    let changed = self.favicons.get(&host) != Some(&data);
+                    self.favicons.insert(host.clone(), data);
+                    self.icon_src.insert(host.clone(), src);
+                    if changed {
+                        self.favicons_dirty = true;
+                        if self.bookmarks.items.iter().any(|b| host_of(&b.url) == host) {
+                            for wi in 0..self.windows.len() {
+                                self.send_bar(wi);
+                            }
+                        }
+                    }
+                }
+            }
             Ev::ChromiumVersion(v) => {
                 let major = wv::major_version(&self.browser_version);
                 log(&format!("engine chromium version: {v:?}"));
@@ -1163,7 +1224,7 @@ impl App {
                 let wi = self.find(win, tab).map(|(wi, _)| wi).or_else(|| self.wi(glance_win.unwrap_or(win)));
                 if let Some(wi) = wi {
                     let fg = unsafe { GetForegroundWindow() } == self.windows[wi].hwnd;
-                    if fg && matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip | PopupKind::Downloads) {
+                    if fg && matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip) {
                         self.ui_post(wi, &json!({"t": "openDownloads", "open": true}));
                     } else {
                         self.push_downloads();
@@ -1565,14 +1626,20 @@ impl App {
         }
         if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0 {
             if let Some((wi, ti)) = self.find(win, tab) {
-                if self.windows[wi].active == tab {
-                    if let Some(v) = &self.windows[wi].tabs[ti].view {
+                let active = self.windows[wi].active == tab;
+                let t = &mut self.windows[wi].tabs[ti];
+                // Reloaded once at once; a page that crashes again right away is left as it is
+                // (Reload, or showing the tab again, tries again) instead of looping.
+                let again = t.crash_reload.map(|r| r.elapsed() < Duration::from_secs(10)).unwrap_or(false);
+                if active && !again {
+                    t.crash_reload = Some(Instant::now());
+                    if let Some(v) = &t.view {
                         unsafe {
                             let _ = v.wv.Reload();
                         }
                     }
                 } else {
-                    self.windows[wi].tabs[ti].crashed = true;
+                    t.crashed = true;
                 }
                 self.mark(wi);
             }
@@ -1643,7 +1710,12 @@ impl App {
             } else {
                 w.profile.clone()
             };
-            nt.favicon = t.favicon.clone();
+            // Icon pictures aren't kept in the session: the site's stored one is used.
+            nt.favicon = if t.favicon.is_empty() && !private {
+                Some(self.favicon_for(&t.url)).filter(|f| f.starts_with("data:")).unwrap_or_default()
+            } else {
+                t.favicon.clone()
+            };
             w.tabs.push(nt);
         }
         if let Some(t) = adopt {
@@ -1700,7 +1772,8 @@ impl App {
         }
         // Hidden pages running downloads live on in another window (their window is going away).
         let gone = self.windows[wi].id;
-        if let Some((oid, oh)) = self.windows.iter().find(|w| w.id != gone).map(|w| (w.id, w.hwnd)) {
+        let other = self.windows.iter().find(|w| w.id != gone).map(|w| (w.id, w.hwnd));
+        if let Some((oid, oh)) = other {
             for (win, t) in self.dl_hosts.iter_mut().filter(|(win, _)| *win == gone) {
                 if let Some(v) = &t.view {
                     unsafe {
@@ -1712,11 +1785,22 @@ impl App {
         }
         let w = self.windows.remove(wi);
         FS_WINS.with(|f| f.borrow_mut().remove(&w.id));
-        for t in w.tabs {
-            if let Some((_, d)) = t.new_window {
+        for mut t in w.tabs {
+            if let Some((_, d)) = t.new_window.take() {
                 unsafe {
                     let _ = d.Complete();
                 }
+            }
+            // Closing a page cancels the download it is running (as for a closed tab): such a
+            // page lives on hidden in another window until its download ends.
+            let downloading = self.dl_ops.keys().any(|id| self.dl_tabs.get(id) == Some(&t.id));
+            if let (true, Some((oid, oh)), Some(v)) = (downloading, other, t.view.as_ref()) {
+                unsafe {
+                    let _ = v.ctrl.SetIsVisible(false);
+                    let _ = v.ctrl.SetParentWindow(oh);
+                }
+                self.dl_hosts.push((oid, t));
+                continue;
             }
             if let Some(v) = t.view {
                 v.close();
@@ -1799,14 +1883,25 @@ impl App {
                 let kept: Vec<&Tab> = w.tabs.iter().filter(|t| !t.url.is_empty() && !t.url.starts_with("chrome-extension://")).collect();
                 let tabs: Vec<SessTab> = kept
                     .iter()
-                    .map(|t| SessTab { url: t.url.clone(), title: t.title.clone(), profile: t.profile.clone(), favicon: t.favicon.clone() })
+                    .map(|t| SessTab {
+                        url: t.url.clone(),
+                        title: t.title.clone(),
+                        profile: t.profile.clone(),
+                        // Pictures stay out of the session file (it is rewritten often); restored
+                        // tabs take the site's stored picture.
+                        favicon: if t.favicon.starts_with("data:") { String::new() } else { t.favicon.clone() },
+                    })
                     .collect();
                 let active = kept.iter().position(|t| t.id == w.active).unwrap_or(0).min(tabs.len().saturating_sub(1));
                 let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                 let (rect, maximized) = unsafe {
                     if GetWindowPlacement(w.hwnd, &mut wp).is_ok() {
-                        let r = w.fs.as_ref().map(|f| f.placement.rcNormalPosition).unwrap_or(wp.rcNormalPosition);
-                        (Some((r.left, r.top, r.right - r.left, r.bottom - r.top)), wp.showCmd == SW_SHOWMAXIMIZED.0 as u32)
+                        // In full screen, the window as it was before; minimized, how it comes back.
+                        let p = w.fs.as_ref().map(|f| f.placement).unwrap_or(wp);
+                        let r = p.rcNormalPosition;
+                        let max = p.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                            || (p.showCmd == SW_SHOWMINIMIZED.0 as u32 && (p.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+                        (Some((r.left, r.top, r.right - r.left, r.bottom - r.top)), max)
                     } else {
                         (None, false)
                     }
@@ -2181,8 +2276,11 @@ impl App {
         // Like other browsers: the panel opens to show the new download.
         if let Some(wi) = self.wi(win) {
             let fg = unsafe { GetForegroundWindow() } == self.windows[wi].hwnd;
-            if fg && matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip | PopupKind::Downloads) {
+            if fg && matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip) {
                 self.ui_post(wi, &json!({"t": "openDownloads", "open": true}));
+            } else if self.windows[wi].popup.kind == PopupKind::Downloads {
+                // Already open: just updated (opening it again would leave the button stuck).
+                self.push_downloads();
             }
         }
     }
@@ -2236,10 +2334,18 @@ impl App {
             }
         }
         // All bytes are in and the file already has its final name, yet the engine still says
-        // "in progress": it is holding the file for a keep-or-delete decision.
-        let held = d.state == "progress"
+        // "in progress": it is holding the file for a keep-or-delete decision. Every finished
+        // download looks like that for a moment (while Windows scans it), so only a state that
+        // lasts 5 seconds counts - a held file stays held until someone decides.
+        let looks_held = d.state == "progress"
             && d.received > 0
             && std::fs::metadata(&d.path).map(|m| m.is_file() && m.len() as i64 == d.received).unwrap_or(false);
+        let held = if looks_held {
+            self.dl_held_since.entry(id).or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5)
+        } else {
+            self.dl_held_since.remove(&id);
+            false
+        };
         let held_changed = if held { self.dl_held.insert(id) } else { self.dl_held.remove(&id) };
         let changed = d.state != before || held_changed;
         if changed {
@@ -2250,6 +2356,7 @@ impl App {
             self.dl_started.remove(&id);
             self.dl_tabs.remove(&id);
             self.dl_held.remove(&id);
+            self.dl_held_since.remove(&id);
             self.release_dl_hosts();
         }
         // Saved when its state changes (not for every byte); shown at most 4 times a second.
@@ -2700,7 +2807,8 @@ impl App {
                 self.new_window(true, "main", vec![SessTab { url: c.link, title: String::new(), ..Default::default() }], 0, None, false);
             }
             "ctxx:search" => {
-                let url = resolve_input(&c.selection, &self.settings.search);
+                // Always a search, even for text that looks like an address.
+                let url = crate::util::search_url(&self.settings.search, &c.selection);
                 self.open_tab(wi, &url, true, after);
             }
             _ => {
@@ -2734,6 +2842,12 @@ impl App {
 
     fn queue_pending(&mut self, p: Pending) {
         let Some((wi, _)) = self.find(0, p.tab()) else {
+            // A page preloaded while typing can't ask anything (and refused, it would be shown
+            // with e.g. a failed sign-in): it is dropped, and Enter loads the address normally.
+            let tab = p.tab();
+            if let Some(pw) = self.windows.iter().position(|w| w.prerender.as_ref().map(|t| t.id == tab).unwrap_or(false)) {
+                self.drop_prerender(pw);
+            }
             p.resolve(false, &json!({"save": false}));
             return;
         };
@@ -2759,10 +2873,20 @@ impl App {
                 i += 1;
             }
         }
+        let active = self.windows[wi].active;
+        // The find bar and print box stay open until closed: a question from the page in front
+        // takes their place (else the page would wait, looking frozen, behind them).
+        if matches!(self.windows[wi].popup.kind, PopupKind::Find | PopupKind::Print)
+            && self.windows[wi].pending_queue.iter().any(|p| p.tab() == active || p.tab() == 0)
+        {
+            self.hide_popup(wi);
+            if self.windows[wi].pending.is_some() {
+                return;
+            }
+        }
         if !matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip) || !self.windows[wi].popup.ready || self.windows[wi].popup.view.is_none() {
             return;
         }
-        let active = self.windows[wi].active;
         let Some(pos) = self.windows[wi].pending_queue.iter().position(|p| p.tab() == active || p.tab() == 0) else { return };
         let Some(p) = self.windows[wi].pending_queue.remove(pos) else { return };
         let tab = p.tab();
@@ -3094,7 +3218,10 @@ impl App {
 
     fn on_glance_created(&mut self, id: u64, ctrl: Option<ICoreWebView2Controller>) {
         let Some(ctrl) = ctrl else {
-            self.close_glance();
+            // Only if it is the preview still being made (not an earlier one's late failure).
+            if self.glance.as_ref().map(|g| g.tab.id == id).unwrap_or(false) {
+                self.close_glance();
+            }
             return;
         };
         let ok = self.glance.as_ref().map(|g| g.tab.id == id && g.tab.view.is_none()).unwrap_or(false);
@@ -3118,7 +3245,8 @@ impl App {
             let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             let _ = SetForegroundWindow(hwnd);
         }
-        wv::navigate(&webview, &url);
+        let page = webview.clone();
+        wv::after_identity(&webview, move || wv::navigate(&page, &url));
     }
 
     /// Sizes the Glance page under its header.
@@ -3491,6 +3619,8 @@ impl App {
                     return;
                 }
                 if v["newTab"].as_bool().unwrap_or(false) {
+                    // Alt+Enter: a page preloaded for this window's address bar is of no use.
+                    self.drop_prerender(wi);
                     self.open_tab(wi, &url, true, None);
                 } else {
                     let active = self.windows[wi].active;
@@ -3784,7 +3914,11 @@ impl App {
             }
             "focusContent" => self.focus_content(wi),
             "drag" => {
-                self.hide_popup(wi);
+                // A page's question, the find bar and the print box stay (and move with the
+                // window); hiding the question would answer it "no".
+                if !matches!(self.windows[wi].popup.kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) {
+                    self.hide_popup(wi);
+                }
                 defer(move || unsafe {
                     let _ = ReleaseCapture();
                     let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
@@ -4669,7 +4803,8 @@ impl App {
                 let _ = w8.SetIsMuted(true);
             }
         }
-        wv::navigate(&webview, &url);
+        let page = webview.clone();
+        wv::after_identity(&webview, move || wv::navigate(&page, &url));
         if let Some(t) = &mut self.windows[wi].prerender {
             t.view = Some(Wv { ctrl, wv: webview });
             t.creating = false;
@@ -4686,7 +4821,17 @@ impl App {
     }
 
     /// If the page being opened was preloaded, shows it instantly in place of the new tab page.
+    /// Otherwise the preloaded page is of no use any more and is closed (it would keep running
+    /// hidden).
     fn swap_prerender(&mut self, wi: usize, url: &str) -> bool {
+        let swapped = self.try_swap_prerender(wi, url);
+        if !swapped {
+            self.drop_prerender(wi);
+        }
+        swapped
+    }
+
+    fn try_swap_prerender(&mut self, wi: usize, url: &str) -> bool {
         let norm = |u: &str| u.trim_end_matches('/').to_ascii_lowercase();
         let ready = self.windows[wi].prerender.as_ref().map(|t| t.view.is_some() && norm(&t.url) == norm(url)).unwrap_or(false);
         let Some(ti) = self.active_ti(wi) else { return false };
@@ -4805,14 +4950,25 @@ impl App {
         }
         let view = Wv { ctrl, wv: webview.clone() };
         let t = &mut self.windows[wi].tabs[ti];
+        // A muted tab stays muted when its page is made again (unloaded, account switch...).
+        if t.muted {
+            if let Ok(w8) = webview.cast::<ICoreWebView2_8>() {
+                unsafe {
+                    let _ = w8.SetIsMuted(true);
+                }
+            }
+        }
         t.view = Some(view);
         let is_active = self.windows[wi].active == tab;
         if let Some((args, deferral)) = self.windows[wi].tabs[ti].new_window.take() {
             unsafe {
                 let _ = args.SetNewWindow(&webview);
                 let _ = args.SetHandled(true);
-                let _ = deferral.Complete();
             }
+            // The engine loads the new window's page once the request completes.
+            wv::after_identity(&webview, move || unsafe {
+                let _ = deferral.Complete();
+            });
             let opener = self.windows[wi].tabs[ti].opener;
             let bg = opener
                 .and_then(|o| self.ti(wi, o))
@@ -4826,7 +4982,8 @@ impl App {
                 self.activate_tab(wi, tab);
             }
         } else if let Some(url) = self.windows[wi].tabs[ti].pending_url.take() {
-            wv::navigate(&webview, &url);
+            let page = webview.clone();
+            wv::after_identity(&webview, move || wv::navigate(&page, &url));
         }
         self.layout(wi);
         if is_active && !self.windows[wi].focus_ui {
@@ -4901,11 +5058,16 @@ impl App {
         }
         self.ensure_tab_view(wi, tab);
         self.layout(wi);
-        self.hide_popup(wi);
-        if is_newtab {
-            self.focus_address(wi);
-        } else {
-            self.focus_content(wi);
+        // Choosing the tab already in front (Ctrl+1, Ctrl+Tab in a one-tab window...) keeps
+        // its page's open question or find bar - hiding it would answer the question "no".
+        let keep = prev == tab && matches!(self.windows[wi].popup.kind, PopupKind::Box | PopupKind::Find);
+        if !keep {
+            self.hide_popup(wi);
+            if is_newtab {
+                self.focus_address(wi);
+            } else {
+                self.focus_content(wi);
+            }
         }
         self.session_dirty = true;
         self.mark(wi);
@@ -4924,6 +5086,7 @@ impl App {
         if self.windows[wi].pending.as_ref().map(|p| p.tab() == tab).unwrap_or(false) {
             self.hide_popup(wi);
         }
+        self.find_hooked.remove(&tab);
         let mut k = 0;
         while k < self.windows[wi].pending_queue.len() {
             if self.windows[wi].pending_queue[k].tab() == tab {
@@ -4986,7 +5149,8 @@ impl App {
         t.from_newtab = t.url == NEWTAB_URL && url != NEWTAB_URL;
         t.url = url.to_string();
         if let Some(v) = &t.view {
-            wv::navigate(&v.wv, url);
+            let (page, url) = (v.wv.clone(), url.to_string());
+            wv::after_identity(&v.wv, move || wv::navigate(&page, &url));
         } else {
             t.pending_url = Some(url.to_string());
             self.ensure_tab_view(wi, tab);
@@ -5005,24 +5169,47 @@ impl App {
             Ok(w8) => (get_bool(|b| unsafe { w8.IsDocumentPlayingAudio(b) }), get_bool(|b| unsafe { w8.IsMuted(b) })),
             Err(_) => (false, false),
         };
+        let host = host_of(&url);
+        // The previous site's icon, still reported on another site's page.
         let stale = {
             let t = &self.windows[wi].tabs[ti];
-            !t.stale_icon.is_empty() && favicon == t.stale_icon
+            !t.stale_icon.is_empty() && favicon == t.stale_icon && site_root(&host) != t.stale_site
         };
+        let private = self.windows[wi].private;
         if stale {
             // Remembered from such a page before this check existed: forget it.
-            let host = host_of(&url);
-            if self.favicons.get(&host) == Some(&favicon) {
+            if self.favicons.get(&host) == Some(&favicon) || self.icon_src.get(&host) == Some(&favicon) {
                 self.favicons.remove(&host);
+                self.icon_src.remove(&host);
                 self.favicons_dirty = true;
             }
         }
-        if !favicon.is_empty() && !stale && !is_internal(&url) && !self.windows[wi].private && favicon.starts_with("http") {
-            let host = host_of(&url);
-            if !host.is_empty() && self.favicons.get(&host) != Some(&favicon) {
-                self.favicons.insert(host, favicon.clone());
-                self.favicons_dirty = true;
+        // What the tab shows: the icon's picture as the engine shows it (kept as data, since many
+        // sites refuse their icon to other pages such as Searchable's toolbar).
+        let mut shown = String::new();
+        let usable = !favicon.is_empty() && !stale && !is_internal(&url) && !host.is_empty();
+        if usable && favicon.starts_with("http") {
+            let t = &self.windows[wi].tabs[ti];
+            if t.icon_uri == favicon && t.favicon.starts_with("data:") {
+                // The tab already has this very icon's picture.
+                shown = t.favicon.clone();
+            } else {
+                let have = self.favicons.get(&host).filter(|d| d.starts_with("data:")).cloned();
+                if self.icon_src.get(&host) != Some(&favicon) || have.is_none() {
+                    if self.icon_asked.insert(format!("{host} {favicon}")) {
+                        let (win, tab, h, src) = (self.windows[wi].id, t.id, host.clone(), favicon.clone());
+                        wv::favicon_data(&v.wv, move |data| dispatch(Ev::IconData(win, tab, h, src, data, !private)));
+                    }
+                    if have.is_none() && !private && self.favicons.get(&host) != Some(&favicon) {
+                        // Until the picture arrives (and for pages that do allow it).
+                        self.favicons.insert(host.clone(), favicon.clone());
+                        self.favicons_dirty = true;
+                    }
+                }
+                shown = have.unwrap_or_else(|| favicon.clone());
             }
+        } else if usable && favicon.starts_with("data:") {
+            shown = favicon.clone();
         }
         let t = &mut self.windows[wi].tabs[ti];
         if !url.is_empty() && url != "about:blank" {
@@ -5032,11 +5219,15 @@ impl App {
         t.back = back;
         t.fwd = fwd;
         // The engine keeps reporting the previous site's icon on Searchable's own pages and on
-        // pages without an icon.
-        if !stale {
+        // pages without an icon (sometimes after briefly reporting none): only a different icon
+        // ends that.
+        if !stale && !favicon.is_empty() {
             t.stale_icon.clear();
         }
-        t.favicon = if !is_internal(&t.url) && !stale && (favicon.starts_with("http") || favicon.starts_with("data:")) { favicon } else { String::new() };
+        if !shown.is_empty() {
+            t.icon_site = site_root(&host).to_string();
+        }
+        t.favicon = shown;
         t.audible = audible;
         t.muted = muted;
     }
@@ -6023,7 +6214,9 @@ impl App {
         if self.browser_version.is_empty() {
             return;
         }
-        let mut hosts: Vec<String> = Vec::new();
+        // Hosts without a picture yet; one known only by its icon's address tries that first
+        // (the toolbar itself may not be allowed to load it).
+        let mut hosts: Vec<(String, Option<String>)> = Vec::new();
         let bar_first = self.bookmarks.items.iter().filter(|b| b.folder.is_empty() || b.folder == "Bookmarks bar");
         let rest = self.bookmarks.items.iter().filter(|b| !(b.folder.is_empty() || b.folder == "Bookmarks bar"));
         for b in bar_first.chain(rest) {
@@ -6031,10 +6224,11 @@ impl App {
                 continue;
             }
             let h = host_of(&b.url);
-            if h.is_empty() || self.favicons.contains_key(&h) || self.icon_tried.contains(&h) || hosts.contains(&h) {
+            let known = self.favicons.get(&h);
+            if h.is_empty() || known.map(|f| f.starts_with("data:")).unwrap_or(false) || self.icon_tried.contains(&h) || hosts.iter().any(|x| x.0 == h) {
                 continue;
             }
-            hosts.push(h);
+            hosts.push((h.clone(), known.filter(|f| f.starts_with("https://") || f.starts_with("http://")).cloned()));
             if self.icon_tried.len() + hosts.len() >= 300 {
                 break;
             }
@@ -6042,7 +6236,7 @@ impl App {
         if hosts.is_empty() {
             return;
         }
-        self.icon_tried.extend(hosts.iter().cloned());
+        self.icon_tried.extend(hosts.iter().map(|x| x.0.clone()));
         let major = wv::major_version(&self.browser_version);
         crate::favicon::spawn_fetch(hosts, wv::user_agent(if major == 0 { 158 } else { major }));
     }
@@ -6052,8 +6246,15 @@ impl App {
         if host.is_empty() {
             return String::new();
         }
-        if let Some(f) = self.favicons.get(&host) {
-            return f.clone();
+        // The same site with or without "www." (a bookmark of whatsapp.com, visited as
+        // www.whatsapp.com) - a picture is preferred to an address the toolbar may not load.
+        let alt = match host.strip_prefix("www.") {
+            Some(bare) => bare.to_string(),
+            None => format!("www.{host}"),
+        };
+        let found = [self.favicons.get(&host), self.favicons.get(&alt)];
+        if let Some(f) = found.iter().flatten().find(|f| f.starts_with("data:")).or(found.iter().flatten().next()) {
+            return (*f).clone();
         }
         let scheme = if url.starts_with("http://") { "http" } else { "https" };
         format!("{scheme}://{host}/favicon.ico")
@@ -6891,12 +7092,17 @@ impl App {
                 },
                 BgMsg::Favicon { host, icon } => {
                     // No icon found: the toolbar still tries the site's /favicon.ico, then a letter.
-                    if let Some(i) = icon {
-                        self.favicons.insert(host, i);
-                        self.favicons_dirty = true;
-                    }
-                    for wi in 0..self.windows.len() {
-                        self.send_bar(wi);
+                    // A picture already stored is never replaced by a mere address, and the
+                    // bookmarks are redrawn only when an icon actually changed.
+                    let stored = self.favicons.get(&host).map(|d| d.starts_with("data:")).unwrap_or(false);
+                    if let Some(i) = icon.filter(|i| i.starts_with("data:") || !stored) {
+                        if self.favicons.get(&host) != Some(&i) {
+                            self.favicons.insert(host, i);
+                            self.favicons_dirty = true;
+                            for wi in 0..self.windows.len() {
+                                self.send_bar(wi);
+                            }
+                        }
                     }
                 }
                 BgMsg::Remote { win, query, list } => {
@@ -7106,13 +7312,16 @@ impl App {
         }
         let urls = args_to_urls(&args, &self.settings.search);
         let private = args.iter().any(|a| a == "--private");
-        if private || self.windows.is_empty() {
+        // Links from other apps never go into a private window: with none other open, they get
+        // a new normal one.
+        let normal = self.windows.iter().rposition(|w| !w.private);
+        if private || normal.is_none() {
             let tabs = if urls.is_empty() { vec![NEWTAB_URL.to_string()] } else { urls };
             let n = tabs.len();
             self.new_window(private, "main", tabs.into_iter().map(|u| SessTab { url: u, title: String::new(), ..Default::default() }).collect(), n - 1, None, false);
             return;
         }
-        let wi = self.windows.iter().rposition(|w| !w.private).unwrap_or(self.windows.len() - 1);
+        let wi = normal.unwrap_or(0);
         let urls = if urls.is_empty() { vec![NEWTAB_URL.to_string()] } else { urls };
         for u in urls {
             self.open_tab(wi, &u, true, None);
@@ -7448,7 +7657,16 @@ unsafe fn setup_chrome_webview(
                         args.VirtualKey(&mut vk)?;
                         if vk == 0x1B {
                             args.SetHandled(true)?;
-                            dispatch(Ev::PopupMsg(win, r#"{"c":"hide"}"#.into()));
+                            // Only a fresh press: the key's release (or auto-repeat) must not
+                            // also dismiss the box that the press revealed next.
+                            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                            args.KeyEventKind(&mut kind)?;
+                            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                            args.PhysicalKeyStatus(&mut status)?;
+                            let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+                            if down && !status.WasKeyDown.as_bool() {
+                                dispatch(Ev::PopupMsg(win, r#"{"c":"hide"}"#.into()));
+                            }
                         }
                     }
                     Ok(())
@@ -7705,7 +7923,11 @@ fn setup_tab_webview(
                     let scheme = if top_url.starts_with("https:") { "https" } else { "http" };
                     format!("{scheme}://{h}")
                 };
-                match blocker::check(&uri, &top_url, rtype(ctx)) {
+                let verdict = blocker::check(&uri, &top_url, rtype(ctx));
+                if cfg!(debug_assertions) && !matches!(verdict, blocker::Verdict::Allow) {
+                    log(&format!("blocked {} (on {top_url})", uri.chars().take(200).collect::<String>()));
+                }
+                match verdict {
                     blocker::Verdict::Allow => {}
                     blocker::Verdict::Redirect(body, mime) => {
                         wv::respond(&env2, &args, 200, &mime, &body, &origin);

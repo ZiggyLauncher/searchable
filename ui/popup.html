@@ -323,13 +323,21 @@ function acctEditHtml(a) {
 function ghostHtml(g) {
   return '<div class="ghost">' + (g.favicon ? '<img src="' + esc(g.favicon) + '" alt="" onerror="this.outerHTML=GLOBE">' : GLOBE) + '<span>' + esc(g.title || 'Tab') + '</span></div>';
 }
+// The popup's real size: the entrance animation starts slightly shrunk, which a plain
+// measurement would include (the window would then clip the bottom row).
+function sizeOf() {
+  root.style.setProperty('transform', 'none', 'important');
+  const r = root.getBoundingClientRect();
+  root.style.removeProperty('transform');
+  return r;
+}
 function render(animate) {
   root.style.width = width + 'px';
   root.classList.toggle('tipmode', kind === 'tip');
   if (kind === 'tip') {
     root.innerHTML = '<div class="tip">' + esc(tip) + '</div>';
     if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
-    const r = root.getBoundingClientRect();
+    const r = sizeOf();
     send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
     return;
   }
@@ -351,7 +359,7 @@ function render(animate) {
       if (e.key === 'Enter' && e.target.tagName !== 'SELECT' && e.target.tagName !== 'BUTTON') { e.preventDefault(); printSend(); }
       else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
     };
-    const r = root.getBoundingClientRect();
+    const r = sizeOf();
     send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
     return;
   }
@@ -371,7 +379,8 @@ function render(animate) {
         (box.defaultCancel ? root.querySelector('.btn:not(.primary)') : root.querySelector('.btn.primary'));
       setTimeout(() => { if (first) { first.focus(); if (first.select) first.select(); } }, 30);
       root.onkeydown = (e) => {
-        if (e.key === 'Enter' && !box.passive && !box.defaultCancel && e.target.tagName !== 'BUTTON') { e.preventDefault(); const p = btns.find((x) => x.primary) || btns[0]; if (p) boxSend(p); }
+        // Like clicks: an Enter right as the box appears was meant for the previous one.
+        if (e.key === 'Enter' && !box.passive && !box.defaultCancel && e.target.tagName !== 'BUTTON') { e.preventDefault(); if (performance.now() - shownAt <= 450) return; const p = btns.find((x) => x.primary) || btns[0]; if (p) boxSend(p); }
         else if (e.key === 'Escape') { e.preventDefault(); const c = btns.find((x) => !x.accept) || btns[0]; if (c) boxSend(c); }
       };
     } else {
@@ -386,7 +395,7 @@ function render(animate) {
         else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'findClose' }); }
       };
     }
-    const r = root.getBoundingClientRect();
+    const r = sizeOf();
     send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
     return;
   }
@@ -397,7 +406,7 @@ function render(animate) {
     if (root.querySelector('.dllist')) root.querySelector('.dllist').scrollTop = scroll;
     if (animate) { root.classList.remove('anim'); void root.offsetWidth; root.classList.add('anim'); }
     root.onkeydown = null;
-    const r = root.getBoundingClientRect();
+    const r = sizeOf();
     send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
     return;
   }
@@ -433,7 +442,7 @@ function render(animate) {
       else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
     };
   }
-  const r = root.getBoundingClientRect();
+  const r = sizeOf();
   send({ c: 'size', w: Math.ceil(r.width), h: Math.ceil(r.height) });
 }
 function markSel() {

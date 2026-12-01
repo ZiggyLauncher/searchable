@@ -404,7 +404,7 @@ let bar = [];
 // Sites without an icon get a tile with their initial.
 function letterIcon(title) {
   const t = String(title || '?').replace(/^(https?:\/\/)?(www\.)?/i, '').trim();
-  return '<span class="lt">' + esc((t.charAt(0) || '?').toUpperCase()) + '</span>';
+  return '<span class="lt">' + esc((Array.from(t)[0] || '?').toUpperCase()) + '</span>';
 }
 let sideKeys = new Set();
 function bmIcon(b, size) {

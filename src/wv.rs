@@ -181,11 +181,13 @@ pub fn identity_active() -> bool {
     UA_OVERRIDE.with(|u| u.borrow().is_some())
 }
 
-/// Auto-attach to the page's frames that run in their own process (cross-site frames, such as
-/// Cloudflare's check box) and to its prerendered pages. Each one starts paused until it has
-/// been given the identity; workers are left alone (they take their frame's identity).
-const AUTO_ATTACH: &str =
-    r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"page"},{"exclude":true}]}"#;
+/// Auto-attach to everything the page starts: frames that run in their own process (cross-site
+/// frames, such as Cloudflare's check box), prerendered pages, and workers. Each starts paused
+/// and is resumed by `on_target_attached` - frames once they have the identity, workers at once
+/// (a worker takes its frame's identity). No type may be filtered out: the engine pauses new
+/// workers for any auto-attach that waits, filtered or not, and a worker nobody is told about
+/// would stay paused for ever.
+const AUTO_ATTACH: &str = r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#;
 
 /// Runs a DevTools method on the page (`session` empty) or on one of its attached targets.
 fn devtools(webview: &ICoreWebView2, session: &str, method: &str, params: &str) {
@@ -212,27 +214,13 @@ fn devtools(webview: &ICoreWebView2, session: &str, method: &str, params: &str) 
 /// requests tell websites the same thing (bot checks such as Cloudflare's compare them).
 pub fn apply_identity(webview: &ICoreWebView2) {
     let Some(params) = UA_OVERRIDE.with(|u| u.borrow().clone()) else { return };
-    // The identity reaches the page asynchronously: a web address the page is sent to before it
-    // is in place is held and loaded right after (else that page's first scripts would still
-    // see the engine's own identity).
-    let ready = std::rc::Rc::new(std::cell::Cell::new(false));
-    let held: std::rc::Rc<std::cell::RefCell<Option<String>>> = Default::default();
+    // The identity reaches the page asynchronously: until it is in place, the page's first load
+    // waits (see `after_identity`), else its first scripts would see the engine's own identity.
+    let key = view_key(webview);
+    WAITING.with(|w| w.borrow_mut().insert(key, (std::time::Instant::now(), Vec::new())));
     unsafe {
-        let (r, h) = (ready.clone(), held.clone());
-        let mut tok = 0i64;
-        let _ = webview.add_NavigationStarting(
-            &webview2_com::NavigationStartingEventHandler::create(Box::new(move |_, args| {
-                if let (false, Some(args)) = (r.get(), args) {
-                    let uri = get_str(|p| args.Uri(p));
-                    if uri.starts_with("http://") || uri.starts_with("https://") {
-                        let _ = args.SetCancel(true);
-                        *h.borrow_mut() = Some(uri);
-                    }
-                }
-                Ok(())
-            })),
-            &mut tok,
-        );
+        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+        SetTimer(None, 0, 3100, Some(identity_timer));
     }
     unsafe {
         if let Ok(receiver) = webview.GetDevToolsProtocolEventReceiver(w!("Target.attachedToTarget")) {
@@ -250,18 +238,67 @@ pub fn apply_identity(webview: &ICoreWebView2) {
         }
     }
     // Auto-attach first (handled at once by the engine); the identity's answer comes back once
-    // the page's renderer has it, and then any held address is loaded.
+    // the page's renderer has it, and then what waited for it runs.
     devtools(webview, "", "Target.setAutoAttach", AUTO_ATTACH);
-    let page = webview.clone();
     let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
-        ready.set(true);
-        if let Some(uri) = held.borrow_mut().take() {
-            navigate(&page, &uri);
-        }
+        identity_ready(key);
         Ok(())
     }));
     unsafe {
-        let _ = webview.CallDevToolsProtocolMethod(w!("Emulation.setUserAgentOverride"), &HSTRING::from(params), &done);
+        if webview.CallDevToolsProtocolMethod(w!("Emulation.setUserAgentOverride"), &HSTRING::from(params), &done).is_err() {
+            identity_ready(key);
+        }
+    }
+}
+
+thread_local! {
+    /// Pages whose identity is on its way: since when, and what runs once it is in place.
+    static WAITING: std::cell::RefCell<std::collections::HashMap<usize, (std::time::Instant, Vec<Box<dyn FnOnce()>>)>> =
+        Default::default();
+}
+
+fn view_key(webview: &ICoreWebView2) -> usize {
+    webview.as_raw() as usize
+}
+
+/// Runs `f` once the page has Searchable's identity (at once if it already has it, or if the
+/// identity is off). Used for a new page's first load.
+pub fn after_identity(webview: &ICoreWebView2, f: impl FnOnce() + 'static) {
+    let mut f: Option<Box<dyn FnOnce()>> = Some(Box::new(f));
+    WAITING.with(|w| {
+        if let Some(e) = w.borrow_mut().get_mut(&view_key(webview)) {
+            e.1.extend(f.take());
+        }
+    });
+    if let Some(f) = f {
+        f();
+    }
+}
+
+fn identity_ready(key: usize) {
+    let actions = WAITING.with(|w| w.borrow_mut().remove(&key)).map(|e| e.1).unwrap_or_default();
+    for a in actions {
+        a();
+    }
+}
+
+/// One-shot safety-net timer started for each page that waits for its identity.
+unsafe extern "system" fn identity_timer(_: HWND, _: u32, id: usize, _: u32) {
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(None, id);
+    }
+    identity_tick();
+}
+
+/// Safety net: a page whose identity hasn't been confirmed within 3 seconds loads anyway rather
+/// than staying blank.
+fn identity_tick() {
+    let late: Vec<usize> = WAITING.with(|w| {
+        w.borrow().iter().filter(|(_, e)| e.0.elapsed() > std::time::Duration::from_secs(3)).map(|(k, _)| *k).collect()
+    });
+    for k in late {
+        crate::util::log("identity not confirmed in time; loading anyway");
+        identity_ready(k);
     }
 }
 
@@ -272,6 +309,15 @@ fn on_target_attached(webview: &ICoreWebView2, json: &str) {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     let Some(session) = v["sessionId"].as_str().filter(|s| !s.is_empty()) else { return };
     let info = &v["targetInfo"];
+    if cfg!(debug_assertions) {
+        crate::util::log(&format!(
+            "attached {} {} waiting={} {}",
+            info["type"].as_str().unwrap_or("?"),
+            info["subtype"].as_str().unwrap_or(""),
+            v["waitingForDebugger"],
+            info["url"].as_str().unwrap_or("").chars().take(120).collect::<String>()
+        ));
+    }
     let frame = match info["type"].as_str() {
         Some("iframe") => true,
         Some("page") => info["subtype"].as_str() == Some("prerender"),
@@ -282,6 +328,11 @@ fn on_target_attached(webview: &ICoreWebView2, json: &str) {
             devtools(webview, session, "Emulation.setUserAgentOverride", &params);
         }
         devtools(webview, session, "Target.setAutoAttach", AUTO_ATTACH);
+    } else if matches!(info["type"].as_str(), Some("service_worker" | "shared_worker")) {
+        // Not tied to one page, so they don't take a frame's identity: their requests get it here.
+        if let Some(params) = UA_OVERRIDE.with(|u| u.borrow().clone()) {
+            devtools(webview, session, "Network.setUserAgentOverride", &params);
+        }
     }
     devtools(webview, session, "Runtime.runIfWaitingForDebugger", "{}");
 }
@@ -350,6 +401,49 @@ mod identity_tests {
         assert!(!is_chromium_version("158.0.x.89", 158));
         assert!(!is_chromium_version("", 158));
         assert_eq!(major_version("158.0.4370.45 beta"), 158);
+    }
+}
+
+/// Reads a whole stream; empty if it is longer than `limit` bytes or can't be read.
+pub fn read_stream(s: &IStream, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let mut n = 0u32;
+        let hr = unsafe { s.Read(buf.as_mut_ptr() as *mut _, buf.len() as u32, Some(&mut n)) };
+        if hr.is_err() {
+            return Vec::new();
+        }
+        if n == 0 {
+            return out;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        if out.len() > limit {
+            return Vec::new();
+        }
+    }
+}
+
+/// The page's icon as the engine shows it (PNG), as a data URL ("" if there is none). Sites
+/// often refuse their icon to other sites (Cross-Origin-Resource-Policy, Cloudflare), so
+/// Searchable keeps the picture itself instead of the icon's address.
+pub fn favicon_data(webview: &ICoreWebView2, done: impl FnOnce(String) + 'static) {
+    let Ok(w15) = webview.cast::<ICoreWebView2_15>() else { return };
+    let handler = webview2_com::GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
+        let bytes = match (hr, stream) {
+            (Ok(()), Some(s)) => read_stream(&s, 64 * 1024),
+            _ => Vec::new(),
+        };
+        done(if bytes.len() >= 60 && bytes.starts_with(b"\x89PNG") {
+            use base64::Engine as _;
+            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))
+        } else {
+            String::new()
+        });
+        Ok(())
+    }));
+    unsafe {
+        let _ = w15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler);
     }
 }
 
