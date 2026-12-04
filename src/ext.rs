@@ -22,27 +22,29 @@ use crate::util::data_dir;
 /// its popup) answers such queries with the page the user is actually looking at: the popup knows
 /// it from Searchable (`__sbActiveHint`), and the background worker asks the open popup.
 pub const TABS_SHIM: &str = r#"(()=>{try{if(globalThis.__sbTabsShim)return;globalThis.__sbTabsShim=1;
-const C=globalThis.chrome,T=C&&C.tabs;if(!T||!T.query||!C.runtime)return;const orig=T.query.bind(T);
+const C=globalThis.chrome,T=C&&C.tabs;if(!T||!T.query||!C.runtime)return;const q0=T.query.bind(T);
+const orig=q=>new Promise((res,rej)=>{try{q0(q,r=>{const e=C.runtime.lastError;if(e)rej(e);else res(r||[]);});}catch(x){rej(x);}});
 let popupUrl=null;try{const mf=C.runtime.getManifest(),pp=(mf.action||mf.browser_action||{}).default_popup;if(pp)popupUrl=C.runtime.getURL(pp).split(/[?#]/)[0];}catch(_){}
 const base=u=>String(u||'').split(/[?#]/)[0];
 const isPage=typeof document!=='undefined';let selfId=null;
 const own=t=>(selfId!==null&&t.id===selfId)||(!!t.url&&base(t.url)===popupUrl);
-async function real(){let hint=globalThis.__sbActiveHint;
+async function real(q){let hint=globalThis.__sbActiveHint;
 if(!hint&&!isPage){try{hint=await C.runtime.sendMessage({__sbActiveTab:1});}catch(_){}}
-const raw=await orig({});if(!raw.some(t=>t.url))return null;const all=raw.filter(t=>!own(t));
+const rest=Object.assign({},q);for(const k of ['active','currentWindow','lastFocusedWindow','windowId','windowType','index','highlighted'])delete rest[k];
+const raw=await orig(rest);if(!raw.some(t=>t.url))return null;const all=raw.filter(t=>!own(t));
 if(hint&&hint.url){const m=all.filter(t=>t.url===hint.url);if(m.length)return m.sort((a,b)=>(b.lastAccessed||0)-(a.lastAccessed||0))[0];
 const n=all.filter(t=>hint.title&&t.title===hint.title);return n[0]||'none';}
 return all.sort((a,b)=>(b.lastAccessed||0)-(a.lastAccessed||0))[0]||null;}
 T.query=function(q,cb){const p=(async()=>{if(isPage&&selfId===null&&T.getCurrent){try{const c=await T.getCurrent();if(c)selfId=c.id;}catch(_){}}
 const r=await orig(q||{});
-if(q&&q.active&&(r.length===0||r.every(own))){const t=await real();if(t==='none')return [];return t?[t]:r;}return r;})();
+if(q&&q.active&&(r.length===0||r.every(own))){const t=await real(q);if(t==='none')return [];return t?[t]:r;}return r;})();
 if(typeof cb==='function'){p.then(cb,()=>cb([]));return;}return p;};
 if(isPage&&globalThis.__sbActiveHint&&C.runtime.onMessage)C.runtime.onMessage.addListener((m,_s,reply)=>{if(m&&m.__sbActiveTab){reply(globalThis.__sbActiveHint);}});
 }catch(_){}})();"#;
 
-const SHIM_MARK: &str = "/*searchable:tabs-shim:2*/";
-/// Marker of the first shim version (replaced by the current one).
-const OLD_MARKS: &[&str] = &["/*searchable:tabs-shim:1*/"];
+const SHIM_MARK: &str = "/*searchable:tabs-shim:3*/";
+/// Markers of earlier shim versions (replaced by the current one).
+const OLD_MARKS: &[&str] = &["/*searchable:tabs-shim:1*/", "/*searchable:tabs-shim:2*/"];
 
 /// Adds [`TABS_SHIM`] to the start of an installed extension's background script. Returns true
 /// when files were changed (the extension then needs to be reloaded once).
@@ -396,5 +398,33 @@ pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s.map(PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shim_upgrade_replaces_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("searchable-shim-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"manifest_version":3,"background":{"service_worker":"sw.js"}}"#).unwrap();
+        // An extension carrying the previous shim before its own (strict) code, as installed.
+        let old = "/*searchable:tabs-shim:2*/\n(()=>{try{old();}catch(_){}})();\n";
+        std::fs::write(dir.join("sw.js"), format!("\"use strict\";\n{old}\"use strict\";\noriginal();\n")).unwrap();
+        assert!(ensure_shim(&dir), "the old shim is replaced");
+        let out = std::fs::read_to_string(dir.join("sw.js")).unwrap();
+        assert_eq!(out, format!("\"use strict\";\n{SHIM_MARK}\n{TABS_SHIM}\n\"use strict\";\noriginal();\n"));
+        assert!(!ensure_shim(&dir), "nothing to do once current");
+        // Code that isn't strict stays so.
+        std::fs::write(dir.join("sw.js"), format!("{old}original();\n")).unwrap();
+        assert!(ensure_shim(&dir));
+        let out = std::fs::read_to_string(dir.join("sw.js")).unwrap();
+        assert_eq!(out, format!("{SHIM_MARK}\n{TABS_SHIM}\noriginal();\n"));
+        // The shim's only line ending like the end of a shim is its last one (what an upgrade cuts at).
+        assert_eq!(format!("{TABS_SHIM}\n").matches("}catch(_){}})();\n").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

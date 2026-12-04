@@ -29,10 +29,11 @@ const Slot=function(){};let p=Slot.prototype;
 for(const k of ['addService','clearCategoryExclusions','clearTargeting','defineSizeMapping','set','setCategoryExclusion','setClickUrl','setCollapseEmptyDiv','setTargeting','updateTargetingFromMap','getSlotId'])p[k]=self_;
 for(const k of ['getAdUnitPath','getAttributeKeys','getCategoryExclusions','getTargeting','getTargetingKeys'])p[k]=arr;
 p.get=nul;p.getResponseInformation=nul;p.getDomId=str;p.getSlotElementId=str;
+p.setConfig=self_;p.setForceSafeFrame=self_;p.setSafeFrameConfig=self_;p.getConfig=function(){return {};};p.getSizes=arr;p.getHtml=str;p.getEscapedQemQueryId=str;
 const Passback=function(){};p=Passback.prototype;p.display=noop;p.get=nul;
 for(const k of ['set','setClickUrl','setTagForChildDirectedTreatment','setTargeting','updateTargetingFromMap'])p[k]=self_;
 const SizeMap=function(){};SizeMap.prototype.addSize=self_;SizeMap.prototype.build=nul;
-const pubads={get:nul,getSlots:arr,getTargeting:arr,getTargetingKeys:arr,getAttributeKeys:arr,
+const pubads={get:nul,getSlots:arr,getTargeting:arr,getTargetingKeys:arr,getAttributeKeys:arr,isInitialLoadDisabled:function(){return false;},getSlotIdMap:function(){return {};},
  definePassback:function(){return new Passback();},defineOutOfPagePassback:function(){return new Passback();}};
 for(const k of ['addEventListener','clearCategoryExclusions','clearTagForChildDirectedTreatment','clearTargeting','set','setCategoryExclusion','setCookieOptions','setForceSafeFrame','setLocation','setPublisherProvidedId','setPrivacySettings','setRequestNonPersonalizedAds','setSafeFrameConfig','setTagForChildDirectedTreatment','setTargeting','setVideoContent'])pubads[k]=self_;
 for(const k of ['clear','collapseEmptyDivs','disableInitialLoad','display','enableAsyncRendering','enableLazyLoad','enableSingleRequest','enableSyncRendering','enableVideoAds','refresh','removeEventListener','setCentering','updateCorrelator'])pubads[k]=noop;
@@ -42,6 +43,8 @@ gt.pubads=function(){return pubads;};gt.companionAds=function(){return {addEvent
 gt.content=function(){return {addEventListener:self_,setContent:noop};};
 gt.defineSlot=function(){return new Slot();};gt.defineOutOfPageSlot=function(){return new Slot();};
 gt.sizeMapping=function(){return new SizeMap();};gt.destroySlots=noop;gt.disablePublisherConsole=noop;gt.display=noop;gt.enableServices=noop;gt.getVersion=str;gt.setAdIframeTitle=noop;
+gt.setConfig=noop;gt.getConfig=function(){return {};};gt.openConsole=noop;
+gt.enums={OutOfPageFormat:{REWARDED:4,TOP_ANCHOR:2,BOTTOM_ANCHOR:3,INTERSTITIAL:5,LEFT_SIDE_RAIL:6,RIGHT_SIDE_RAIL:7},TrafficSource:{ORGANIC:0,PURCHASED:1}};
 window.googletag=gt;for(const f of queued)gt.cmd.push(f);
 })();"#;
 
@@ -73,7 +76,10 @@ window._gat=gat;const q=window._gaq||[];if(Array.isArray(q)){const fns=q.slice()
 })();"#;
 
 const APSTAG: &str = r#"(function(){'use strict';const noop=function(){};
-window.apstag={_Q:[],fetchBids:function(a,b){if(typeof b==='function')b([]);},init:noop,setDisplayBids:noop,targetingKeys:function(){return [];}};})();"#;
+const old=window.apstag;const queued=old&&Array.isArray(old._Q)?old._Q.slice():[];
+const ap={_Q:[],fetchBids:function(a,b){if(typeof b==='function')b([]);},init:noop,setDisplayBids:noop,targetingKeys:function(){return [];}};
+ap._Q.push=function(e){try{if(e&&e[0]==='f')ap.fetchBids.apply(null,e[1]);}catch(x){}return 0;};
+window.apstag=ap;for(const e of queued)ap._Q.push(e);})();"#;
 
 const BAB: &str = r#"(function(){'use strict';
 const Fab=function(){};const p=Fab.prototype;
@@ -82,8 +88,8 @@ p.on=function(detected,fn){if(!detected&&typeof fn==='function')setTimeout(fn,1)
 p.onDetected=function(){return this;};p.onNotDetected=function(fn){if(typeof fn==='function')setTimeout(fn,1);return this;};
 p.options={set:function(){return this;},get:function(){return this;}};
 const inst=new Fab();
-for(const n of ['BlockAdBlock','FuckAdBlock','SniffAdBlock'])try{Object.defineProperty(window,n,{value:Fab,configurable:false,writable:false});}catch(e){}
-for(const n of ['blockAdBlock','fuckAdBlock','sniffAdBlock'])try{Object.defineProperty(window,n,{value:inst,configurable:false,writable:false});}catch(e){}
+for(const n of ['BlockAdBlock','FuckAdBlock','SniffAdBlock'])try{Object.defineProperty(window,n,{get:function(){return Fab;},set:function(){},configurable:false});}catch(e){}
+for(const n of ['blockAdBlock','fuckAdBlock','sniffAdBlock'])try{Object.defineProperty(window,n,{get:function(){return inst;},set:function(){},configurable:false});}catch(e){}
 })();"#;
 
 const POPADS: &str = r#"(function(){'use strict';
