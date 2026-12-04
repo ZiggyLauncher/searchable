@@ -9,6 +9,18 @@ use base64::engine::general_purpose::STANDARD;
 
 const SCRIPTLETS: &str = include_str!("../res/scriptlets.js");
 
+const FINGERPRINT2: &str = r#"(function(){'use strict';
+let id='';for(let i=0;i<8;i++)id+=(Math.random()*0x10000+0x1000|0).toString(16).slice(-4);
+const fp2=function(){};
+fp2.get=function(opts,cb){if(!cb)cb=opts;setTimeout(function(){if(typeof cb==='function')cb(id,[]);},1);};
+fp2.prototype={get:fp2.get};
+window.Fingerprint2=fp2;})();"#;
+
+const FINGERPRINT3: &str = r#"(function(){'use strict';
+let id='';for(let i=0;i<8;i++)id+=(Math.random()*0x10000+0x1000|0).toString(16).slice(-4);
+const FingerprintJS=class{static hashComponents(){return id;}static load(){return Promise.resolve(new FingerprintJS());}get(){return Promise.resolve({visitorId:id});}};
+window.FingerprintJS=FingerprintJS;})();"#;
+
 const GIF_1X1: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 const GPT: &str = r#"(function(){'use strict';
@@ -100,7 +112,7 @@ pub fn all() -> Vec<Resource> {
     let js = "application/javascript";
     let mut out = vec![
         text("noop.js", &["noopjs", "abp-resource:blank-js"], js, "(function(){'use strict';})();"),
-        text("noop.txt", &["nooptext"], "text/plain", ""),
+        text("noop.txt", &["nooptext", "empty"], "text/plain", ""),
         text("noop.css", &["noopcss", "abp-resource:blank-css"], "text/css", ""),
         text("noop.html", &["noopframe", "abp-resource:blank-html"], "text/html", "<!DOCTYPE html><html><head></head><body></body></html>"),
         text("noop.json", &["noopjson"], "application/json", "{}"),
@@ -118,6 +130,10 @@ pub fn all() -> Vec<Resource> {
         text("popads.js", &["popads.net.js", "prevent-popads-net.js"], js, POPADS),
         text("prebid-ads.js", &[], js, "window.canRunAds=true;window.isAdBlockActive=false;"),
         text("scorecardresearch_beacon.js", &["scorecardresearch.com/beacon.js"], js, "window.COMSCORE={purge:function(){window._comscore=[];},beacon:function(){}};"),
+        // As uBlock's: a random id per page instead of a fingerprint.
+        text("fingerprint2.js", &[], js, FINGERPRINT2),
+        text("fingerprint3.js", &[], js, FINGERPRINT3),
+        text("chartbeat.js", &[], js, "(function(){'use strict';const noop=function(){};window.pSUPERFLY={activity:noop,virtualPage:noop};})();"),
     ];
     // Scriptlets: one function per `// @resource name aliases...` block.
     let mut blocks: Vec<(Vec<String>, String)> = Vec::new();

@@ -83,7 +83,7 @@ footer a:hover { background: var(--hover); color: var(--text); }
 /*COMMON_JS*/
 const clock = document.getElementById('clock'), date = document.getElementById('date');
 // Entrance each time the page is shown (it is often prepared in advance, hidden).
-function enter() { const n = document.querySelector('.nt'); n.classList.remove('enter'); void n.offsetWidth; n.classList.add('enter'); }
+function enter() { const n = document.querySelector('.nt'); n.classList.remove('enter'); void n.offsetWidth; n.classList.add('enter'); tick(); }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') enter(); });
 if (document.visibilityState === 'visible') enter();
 function tick() {

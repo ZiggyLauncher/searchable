@@ -31,6 +31,12 @@ const LISTS: &[&str] = &[
     "https://easylist-downloads.adblockplus.org/antiadblockfilters.txt",
 ];
 const REFRESH_MS: u64 = 4 * 24 * 3600 * 1000;
+/// Bump when the way lists are processed changes (forces a rebuild; saved lists are redone).
+const PROCESSING: &str = "preprocess-2";
+/// One loader at a time; when the last one started; an update asked for while one ran.
+static LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_TRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct State {
     engine: Option<Engine>,
@@ -190,27 +196,102 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Result<String, String> {
         .map_err(|e| format!("{url}: {e}"))
 }
 
-/// Downloads every list (following uBlock-style `!#include` lines). Fails only if all fail.
-fn download_lists() -> Result<Vec<String>, String> {
+/// Where a list's last good download is kept (processed); its age is the list's age.
+fn saved_list(url: &str) -> std::path::PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in PROCESSING.bytes().chain(std::iter::once(b'|')).chain(url.bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    dir().join(format!("list-{h:016x}.txt"))
+}
+
+/// When a saved list was downloaded (ms), if it is saved.
+fn saved_at(url: &str) -> Option<u64> {
+    let t = std::fs::metadata(saved_list(url)).and_then(|m| m.modified()).ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
+}
+
+/// The list was never downloaded, or is old (or dated in the future: the clock was wrong).
+fn list_due(url: &str) -> bool {
+    match saved_at(url) {
+        Some(t) => now_ms().checked_sub(t).map(|age| age > REFRESH_MS).unwrap_or(true),
+        None => true,
+    }
+}
+
+/// When the lists were last updated, for Settings: the oldest saved list.
+fn lists_time() -> u64 {
+    LISTS.iter().filter_map(|u| saved_at(u)).min().unwrap_or_else(read_updated)
+}
+
+/// A web page (a captive portal or an error page) instead of a list.
+fn web_page(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}').trim_start().starts_with('<')
+}
+
+/// Not a usable list: a web page, or (nearly) empty. (An included part may be tiny.)
+fn not_a_list(text: &str) -> bool {
+    text.len() <= 200 || web_page(text)
+}
+
+/// The lists to build the engine from.
+struct Lists {
+    texts: Vec<String>,
+    /// Some list was downloaded now.
+    changed: bool,
+    errors: Vec<String>,
+}
+
+/// Downloads the lists that are due (all of them if `force`), following uBlock-style
+/// `!#include` lines. The others, and any that fail, are used as last downloaded: dropping a
+/// list would lose its filters until the next update.
+fn gather_lists(force: bool) -> Lists {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
         .user_agent("Searchable/0.1")
         .build()
         .into();
-    let mut out = Vec::new();
-    let mut errors = Vec::new();
+    let mut out = Lists { texts: Vec::new(), changed: false, errors: Vec::new() };
     for url in LISTS {
-        match fetch(&agent, url) {
-            Ok(text) if text.len() > 200 => {
-                let base = &url[..url.rfind('/').map(|i| i + 1).unwrap_or(url.len())];
-                let full = preprocess(&text, &mut |inc| fetch(&agent, &format!("{base}{inc}")).ok().map(|t| preprocess(&t, &mut |_| None)));
-                out.push(full);
+        let saved = saved_list(url);
+        if !force && !list_due(url) {
+            if let Ok(text) = std::fs::read_to_string(&saved) {
+                out.texts.push(text);
+                continue;
             }
-            Ok(_) => errors.push(format!("{url}: empty")),
-            Err(e) => errors.push(e),
+        }
+        match fetch(&agent, url) {
+            Ok(text) if !not_a_list(&text) => {
+                let base = &url[..url.rfind('/').map(|i| i + 1).unwrap_or(url.len())];
+                let mut missing = false;
+                let full = preprocess(&text, &mut |inc| {
+                    let body = fetch(&agent, &format!("{base}{inc}")).ok().filter(|t| !web_page(t)).map(|t| preprocess(&t, &mut |_| None));
+                    missing |= body.is_none();
+                    body
+                });
+                if !missing {
+                    let _ = crate::util::write_atomic(&saved, full.as_bytes());
+                    out.texts.push(full);
+                    out.changed = true;
+                    continue;
+                }
+                out.errors.push(format!("{url}: a part of the list failed to download"));
+                // Better than nothing if it was never downloaded (not saved: tried again later).
+                if !saved.exists() {
+                    out.texts.push(full);
+                    out.changed = true;
+                    continue;
+                }
+            }
+            Ok(_) => out.errors.push(format!("{url}: not a filter list")),
+            Err(e) => out.errors.push(e),
+        }
+        if let Ok(text) = std::fs::read_to_string(&saved) {
+            out.texts.push(text);
         }
     }
-    if out.is_empty() { Err(errors.join("; ")) } else { Ok(out) }
+    out
 }
 
 /// Applies a list's `!#if <condition>` / `!#else` / `!#endif` blocks for Searchable (a desktop
@@ -342,43 +423,85 @@ fn build(lists: Vec<String>) -> Engine {
     Engine::new_with_filter_set(set)
 }
 
-/// Loads the cached engine quickly, then refreshes the lists if they are old (or `force`).
+fn signature() -> String {
+    format!("{PROCESSING}\n{}", LISTS.join("\n"))
+}
+
+fn same_lists() -> bool {
+    std::fs::read_to_string(dir().join("lists.txt")).map(|s| s == signature()).unwrap_or(false)
+}
+
+/// Some list is old or missing, or the engine must be built.
+fn update_due() -> bool {
+    !same_lists() || !dir().join("engine.dat").exists() || LISTS.iter().any(|u| list_due(u))
+}
+
+/// Loads the saved engine quickly, then updates the lists that are due (all of them if `force`).
 pub fn spawn_loader(force: bool) {
+    spawn(!force, force);
+}
+
+/// While the browser stays open: lists that are due are updated (tried at most hourly).
+pub fn refresh_if_due() {
+    use std::sync::atomic::Ordering;
+    if !LOADING.load(Ordering::SeqCst) && now_ms().saturating_sub(LAST_TRY.load(Ordering::SeqCst)) >= 3_600_000 && update_due() {
+        spawn(false, false);
+    }
+}
+
+/// One loader at a time: an update asked for while one runs is done by it before it stops.
+fn spawn(startup: bool, force: bool) {
+    use std::sync::atomic::Ordering;
+    if force {
+        FORCE.store(true, Ordering::SeqCst);
+    }
     std::thread::spawn(move || {
-        let dat_path = dir().join("engine.dat");
-        let sig_path = dir().join("lists.txt");
-        // Bump the first line when the way lists are processed changes (forces a rebuild).
-        let signature = format!("preprocess-2\n{}", LISTS.join("\n"));
-        let same_lists = std::fs::read_to_string(&sig_path).map(|s| s == signature).unwrap_or(false);
-        let updated = read_updated();
-        if !force {
+        if LOADING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        LAST_TRY.store(now_ms(), Ordering::SeqCst);
+        if startup {
+            let dat_path = dir().join("engine.dat");
             if let Ok(dat) = std::fs::read(&dat_path) {
                 let mut e = Engine::default();
                 if e.deserialize(&dat).is_ok() {
                     e.use_resources(crate::resources::all());
-                    bg::send(BgMsg::Engine { engine: Box::new(e), updated });
+                    bg::send(BgMsg::Engine { engine: Box::new(e), updated: lists_time() });
                 } else {
                     let _ = std::fs::remove_file(&dat_path);
                 }
             }
         }
-        let stale = force || !same_lists || !dat_path.exists() || now_ms().saturating_sub(updated) > REFRESH_MS;
-        if !stale {
-            return;
-        }
-        match download_lists() {
-            Ok(lists) => {
-                let mut engine = build(lists);
-                let _ = crate::util::write_atomic(&dat_path, &engine.serialize());
-                let _ = std::fs::write(&sig_path, &signature);
-                let ts = now_ms();
-                let _ = std::fs::write(dir().join("updated.txt"), ts.to_string());
-                engine.use_resources(crate::resources::all());
-                bg::send(BgMsg::Engine { engine: Box::new(engine), updated: ts });
+        let mut check = true;
+        loop {
+            let force = FORCE.swap(false, Ordering::SeqCst);
+            if force || (check && update_due()) {
+                update_lists(force);
             }
-            Err(e) => bg::send(BgMsg::ListsFailed(e)),
+            check = false;
+            LOADING.store(false, Ordering::SeqCst);
+            if !FORCE.load(Ordering::SeqCst) || LOADING.swap(true, Ordering::SeqCst) {
+                break;
+            }
         }
     });
+}
+
+/// Downloads the lists that are due and builds the engine if anything changed.
+fn update_lists(force: bool) {
+    let dat_path = dir().join("engine.dat");
+    let lists = gather_lists(force);
+    let errors = lists.errors.join("; ");
+    if !lists.texts.is_empty() && (lists.changed || !same_lists() || !dat_path.exists()) {
+        let mut engine = build(lists.texts);
+        let _ = crate::util::write_atomic(&dat_path, &engine.serialize());
+        let _ = std::fs::write(dir().join("lists.txt"), signature());
+        engine.use_resources(crate::resources::all());
+        bg::send(BgMsg::Engine { engine: Box::new(engine), updated: lists_time() });
+    }
+    if !errors.is_empty() {
+        bg::send(BgMsg::ListsFailed(errors));
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +518,16 @@ mod tests {
         assert!(eval_condition("(env_safari || env_chromium) && !env_mv3"));
         assert!(!eval_condition("false"));
         assert!(!eval_condition("adguard"));
+    }
+
+    #[test]
+    fn list_checks() {
+        assert!(web_page("<!DOCTYPE html><html><body>Sign in to the network</body></html>"));
+        assert!(web_page("\u{feff}  <html>"));
+        assert!(!web_page("! Title: uBlock filters\n||ads.example^\n"));
+        assert!(!web_page(""), "an empty included part is not a web page");
+        assert!(not_a_list("[Adblock Plus 2.0]\n"), "too short for a whole list");
+        assert!(!not_a_list(&format!("[Adblock Plus 2.0]\n{}", "||ads.example^\n".repeat(20))));
     }
 
     #[test]

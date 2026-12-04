@@ -305,10 +305,13 @@ fn firefox_data(profile: &Path, bookmarks: bool, history: bool, out: &mut Import
         .map_err(|e| format!("places: {e}"))?;
     let us_to_ms = |us: i64| if us > 0 { (us / 1000) as u64 } else { now_ms() };
     if bookmarks {
+        // Firefox keeps each tag as a folder under its tags root holding untitled copies of the
+        // tagged bookmarks: those copies aren't bookmarks.
         let mut stmt = conn
             .prepare(
                 "SELECT p.url, b.title, b.dateAdded, (SELECT f.title FROM moz_bookmarks f WHERE f.id = b.parent)
-                 FROM moz_bookmarks b JOIN moz_places p ON p.id = b.fk WHERE b.type = 1",
+                 FROM moz_bookmarks b JOIN moz_places p ON p.id = b.fk WHERE b.type = 1
+                 AND b.parent NOT IN (SELECT id FROM moz_bookmarks WHERE parent = (SELECT id FROM moz_bookmarks WHERE guid = 'tags________'))",
             )
             .map_err(|e| format!("bookmarks: {e}"))?;
         let rows = stmt

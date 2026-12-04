@@ -792,6 +792,9 @@ pub struct Win {
     menu_urls: Vec<String>,
     /// Page being loaded invisibly while the user types its address (opened instantly on Enter).
     prerender: Option<Tab>,
+    /// The active tab's id given to its preloaded page when that took its place (old, new): told
+    /// to the toolbar once, so the tab isn't animated as closed and opened again.
+    renamed: Option<(u64, u64)>,
     /// Rounded page-card corner overlays and what they were last painted with.
     corners: [HWND; 4],
     corner_key: (i32, u32),
@@ -2034,6 +2037,7 @@ impl App {
             spare: None,
             menu_urls: Vec::new(),
             prerender: None,
+            renamed: None,
             corners: [0, 1, 2, 3].map(|_| win::create_corner(hwnd)),
             ui_host: win::create_ui_host(hwnd),
             status: win::create_status(hwnd),
@@ -4128,6 +4132,7 @@ impl App {
         };
         let state = json!({
             "drag": drag,
+            "renamed": w.renamed.map(|(a, b)| json!([a, b])),
             "t": "state",
             "dark": dark,
             "private": w.private,
@@ -4144,6 +4149,7 @@ impl App {
             "side": match self.side(wi) { Some(true) => "left", Some(false) => "right", None => "" },
         });
         self.ui_post(wi, &state);
+        self.windows[wi].renamed = None;
     }
 
     fn on_ui_msg(&mut self, wi: usize, v: Value) {
@@ -5631,6 +5637,7 @@ impl App {
         }
         let new_id = pre.id;
         let old = std::mem::replace(&mut self.windows[wi].tabs[ti], pre);
+        self.windows[wi].renamed = Some((old.id, new_id));
         if let Some(v) = old.view {
             v.close();
         }
@@ -6219,6 +6226,9 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.settings.adblock {
+            blocker::refresh_if_due();
+        }
         let sleep = Duration::from_secs(self.settings.sleep_minutes as u64 * 60);
         let discard = Duration::from_secs(self.settings.discard_minutes as u64 * 60);
         // Unloading would lose something: a running download, a question the page is waiting
@@ -6701,7 +6711,9 @@ impl App {
             "bookmarkUpdate" => {
                 let url = v["url"].as_str().unwrap_or("");
                 let title = v["title"].as_str().unwrap_or("");
-                let new_url = resolve_input(v["newUrl"].as_str().unwrap_or(url), &self.settings.search);
+                // An emptied address field keeps the address (it isn't the new tab page).
+                let typed = v["newUrl"].as_str().unwrap_or("").trim();
+                let new_url = if typed.is_empty() { url.to_string() } else { resolve_input(typed, &self.settings.search) };
                 // Another bookmark already has that address: no duplicate (deleting one would
                 // delete both).
                 if new_url != url && self.bookmarks.contains(&new_url) {
@@ -6715,9 +6727,10 @@ impl App {
                 self.mark_all();
             }
             "bookmarkAdd" => {
-                let url = resolve_input(v["url"].as_str().unwrap_or(""), &self.settings.search);
+                let typed = v["url"].as_str().unwrap_or("").trim();
+                let url = resolve_input(typed, &self.settings.search);
                 let title = v["title"].as_str().unwrap_or("").to_string();
-                if !self.bookmarks.contains(&url) {
+                if !typed.is_empty() && !self.bookmarks.contains(&url) {
                     self.bookmarks.toggle(&url, &title);
                 }
                 self.tab_post(wi, ti, &json!({"t": "bookmarks", "items": self.bookmarks_json()}));
@@ -6754,8 +6767,9 @@ impl App {
             }
             "clearData" => self.clear_data(wi, &v),
             "extInstall" => {
-                let text = v["text"].as_str().unwrap_or("");
-                match ext::parse_store_id(text) {
+                let text = v["text"].as_str().unwrap_or("").trim();
+                // A pasted Edge Add-ons link installs from that store (its IDs aren't Chrome's).
+                match ext::is_store_page(text).or_else(|| ext::parse_store_id(text)) {
                     Some(id) => self.install_store_ext(id),
                     None => self.toast("Paste a Chrome Web Store link or a 32-letter extension ID"),
                 }
@@ -8581,6 +8595,13 @@ impl App {
 
     /// Installs extensions one after another (downloads run in the background).
     fn queue_extensions(&mut self, list: Vec<(String, &'static str)>) {
+        self.enqueue_extensions(list);
+        self.next_ext();
+    }
+
+    /// Adds the extensions not installed or on their way to the queue; returns how many.
+    fn enqueue_extensions(&mut self, list: Vec<(String, &'static str)>) -> usize {
+        let mut added = 0;
         for (id, store) in list {
             let have = self.exts.iter().any(|(_, e)| e.id == id)
                 || self.ext_queue.iter().any(|(q, _)| *q == id)
@@ -8588,9 +8609,10 @@ impl App {
             if !have {
                 self.ext_queue.push_back((id, store));
                 self.ext_queue_total += 1;
+                added += 1;
             }
         }
-        self.next_ext();
+        added
     }
 
     fn next_ext(&mut self) {
@@ -8867,10 +8889,14 @@ impl App {
                 BgMsg::Engine { engine, updated } => {
                     blocker::set_engine(*engine);
                     self.lists_updated = updated;
+                    // A failure reported earlier is over (a new one is reported after this).
+                    self.lists_error.clear();
+                    log(&format!("filter engine ready (lists from {updated})"));
                     let p = self.settings_payload();
                     self.pages(&p);
                 }
                 BgMsg::ListsFailed(e) => {
+                    log(&format!("filter lists: {e}"));
                     self.lists_error = e;
                     let p = self.settings_payload();
                     self.pages(&p);
@@ -8936,21 +8962,17 @@ impl App {
                     self.broadcast("searchable://welcome", &v);
                 }
                 BgMsg::Imported(r) => {
-                    let mut nb = 0;
-                    for b in r.bookmarks.into_iter().rev() {
-                        if !self.bookmarks.contains(&b.url) {
-                            self.bookmarks.items.insert(0, b);
-                            nb += 1;
-                        }
-                    }
+                    let nb = self.bookmarks.add_imported(r.bookmarks);
                     if nb > 0 {
                         self.bookmarks.save();
                     }
                     let nh = self.history.merge(r.history);
                     self.history.save_if_dirty();
-                    let ne = r.extensions.len();
+                    // Only the extensions that will really be added are announced (the page
+                    // waits for them to finish otherwise).
+                    let ne = self.enqueue_extensions(r.extensions);
                     self.pages(&json!({"t": "imported", "bookmarks": nb, "history": nh, "extensions": ne, "errors": r.errors}));
-                    self.queue_extensions(r.extensions);
+                    self.next_ext();
                     self.mark_all();
                 }
             }
@@ -9953,12 +9975,15 @@ fn setup_tab_webview(
                         blocked2.set(blocked2.get() + 1);
                     }
                     blocker::Verdict::Block => {
-                        // A quiet, successful empty answer: pages that test whether their ads
-                        // failed to load see nothing unusual.
+                        // A quiet, successful empty answer, except for scripts: those fail to
+                        // load, as with uBlock and Brave, whose behaviour the filter lists are
+                        // written for. A page that loads e.g. a video ad library and gets an
+                        // "empty success" goes on to use it and breaks (the player never starts);
+                        // on a failed load it plays without ads. Stand-ins (redirects) cover
+                        // the scripts pages can't do without.
                         const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x01\x44\x00\x3b";
                         match ctx {
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => wv::block_response(&env2, &args),
-                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => wv::respond(&env2, &args, 200, "application/javascript", b"", &origin),
+                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => wv::block_response(&env2, &args),
                             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => wv::respond(&env2, &args, 200, "text/css", b"", &origin),
                             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => wv::respond(&env2, &args, 200, "image/gif", GIF, &origin),
                             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => wv::respond(

@@ -385,6 +385,18 @@ impl Bookmarks {
     pub fn contains(&self, url: &str) -> bool {
         self.items.iter().any(|b| b.url == url)
     }
+    /// Puts the imported bookmarks with new addresses on top, in their order (of repeats, the
+    /// last one is kept); returns how many. One pass: a large collection must not freeze the
+    /// window. Not saved.
+    pub fn add_imported(&mut self, imported: Vec<Bookmark>) -> usize {
+        let mut seen: std::collections::HashSet<String> = self.items.iter().map(|b| b.url.clone()).collect();
+        let mut new: Vec<Bookmark> = imported.into_iter().rev().filter(|b| seen.insert(b.url.clone())).collect();
+        new.reverse();
+        let n = new.len();
+        new.append(&mut self.items);
+        self.items = new;
+        n
+    }
     /// Adds or removes; returns the new state.
     pub fn toggle(&mut self, url: &str, title: &str) -> bool {
         if self.contains(url) {
@@ -541,4 +553,34 @@ pub fn load_ext_registry() -> HashMap<String, String> {
 
 pub fn save_ext_registry(r: &HashMap<String, String>) {
     save("extensions.json", r.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bm(url: &str, title: &str) -> Bookmark {
+        Bookmark { url: url.into(), title: title.into(), ts: 0, folder: String::new() }
+    }
+
+    #[test]
+    fn import_merge_keeps_the_old_order() {
+        let existing = vec![bm("https://e/1", "e1"), bm("https://x/dup", "existing")];
+        let imported = vec![bm("https://a/", "a1"), bm("https://x/dup", "imp"), bm("https://b/", "b"), bm("https://a/", "a2"), bm("https://c/", "c")];
+        // The way it was done before: one at a time, each checked against everything.
+        let mut old = Bookmarks { items: existing.clone(), rev: Default::default() };
+        let mut n_old = 0;
+        for b in imported.clone().into_iter().rev() {
+            if !old.contains(&b.url) {
+                old.items.insert(0, b);
+                n_old += 1;
+            }
+        }
+        let mut new = Bookmarks { items: existing, rev: Default::default() };
+        let n_new = new.add_imported(imported);
+        let titles = |b: &Bookmarks| b.items.iter().map(|x| x.title.clone()).collect::<Vec<_>>();
+        assert_eq!(n_new, n_old);
+        assert_eq!(titles(&new), titles(&old));
+        assert_eq!(titles(&new), ["b", "a2", "c", "e1", "existing"]);
+    }
 }

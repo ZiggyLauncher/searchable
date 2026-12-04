@@ -746,13 +746,16 @@ function createTab(id) {
   const el = document.createElement('div');
   el.className = 'tab';
   el.dataset.id = id;
+  // The tab's current id (it changes when a preloaded page takes the tab's place).
+  const tid = () => +el.dataset.id;
   el.innerHTML = '<div class="fav"></div><div class="title"></div><button class="audio" tabindex="-1"></button><button class="x" tabindex="-1" title="Close tab (Ctrl+W)">' + icon('close', 13, 2) + '</button>';
-  el.addEventListener('pointerdown', (e) => onTabDown(e, el, id));
-  el.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeByMouse(id); } });
+  el.addEventListener('pointerdown', (e) => onTabDown(e, el, tid()));
+  el.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeByMouse(tid()); } });
   el.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
-  el.addEventListener('contextmenu', (e) => { e.preventDefault(); openPopup('menu', null, { c: 'tabMenu', id, x: e.clientX, y: e.clientY + 4 }); });
+  el.addEventListener('contextmenu', (e) => { e.preventDefault(); openPopup('menu', null, { c: 'tabMenu', id: tid(), x: e.clientX, y: e.clientY + 4 }); });
   // Hovering a sleeping tab starts waking it, so it is ready by the time you click.
   el.addEventListener('mouseenter', () => {
+    const id = tid();
     const t = S && S.tabs.find((v) => v.id === id);
     clearTimeout(warmTimer);
     if (t && t.sleeping) warmTimer = setTimeout(() => send({ c: 'warm', id }), 80);
@@ -760,8 +763,8 @@ function createTab(id) {
   el.addEventListener('mouseleave', () => clearTimeout(warmTimer));
   const x = el.querySelector('.x'), au = el.querySelector('.audio');
   for (const b of [x, au]) b.addEventListener('pointerdown', (e) => e.stopPropagation());
-  x.addEventListener('click', (e) => { e.stopPropagation(); closeByMouse(id); });
-  au.addEventListener('click', (e) => { e.stopPropagation(); send({ c: 'mute', id }); });
+  x.addEventListener('click', (e) => { e.stopPropagation(); closeByMouse(tid()); });
+  au.addEventListener('click', (e) => { e.stopPropagation(); send({ c: 'mute', id: tid() }); });
   return el;
 }
 function setFav(el, t) {
@@ -807,6 +810,13 @@ function updateTab(el, t) {
 }
 let firstRender = true;
 function renderTabs() {
+  // The active tab's preloaded page took its place under a new id: same element, no closing
+  // and opening animation.
+  if (S.renamed) {
+    const [from, to] = S.renamed;
+    const el = tabEls.get(from);
+    if (el && !tabEls.has(to)) { tabEls.delete(from); tabEls.set(to, el); el.dataset.id = to; }
+  }
   const ids = new Set(S.tabs.map((t) => t.id));
   for (const [id, el] of tabEls) {
     if (!ids.has(id)) {
@@ -1124,7 +1134,12 @@ document.addEventListener('dragend', clearLinkMark);
 
 // ---------- State ----------
 function apply(state) {
-  if (drag && drag.moved) { pendingState = state; return; }
+  if (drag && drag.moved) {
+    // Only the latest state waits, but a tab id change it replaces must still be told.
+    if (pendingState && pendingState.renamed && !state.renamed) state.renamed = pendingState.renamed;
+    pendingState = state;
+    return;
+  }
   // Switching tabs while typing: park the text on the tab it was typed in.
   if (S && state.active !== S.active && editing && document.activeElement === url) {
     keepDraft(S.active, S.nav.raw);
