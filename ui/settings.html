@@ -208,6 +208,19 @@ $('#default').onclick = () => send({ c: 'makeDefault' });
 $('#profile-add').onclick = () => send({ c: 'profileAdd' });
 const PALETTE = ['#6e6e73', '#e5484d', '#f76b15', '#e2a336', '#30a46c', '#0090ff', '#8e4ec6', '#d6409f'];
 function renderProfiles(list) {
+  // The cards are rebuilt when anything about the accounts changes: a name being typed (only
+  // saved when the field is left) keeps its text, focus and cursor.
+  const a = document.activeElement;
+  const keep = a && a.matches && a.matches('#profiles [data-rename]')
+    ? { id: a.closest('[data-profile]').dataset.profile, value: a.value, s: a.selectionStart, e: a.selectionEnd } : null;
+  renderProfileCards(list);
+  if (keep) {
+    const f = [...document.querySelectorAll('#profiles [data-profile]')].find((r) => r.dataset.profile === keep.id);
+    const field = f && f.querySelector('[data-rename]');
+    if (field) { field.value = keep.value; field.focus(); field.setSelectionRange(keep.s, keep.e); }
+  }
+}
+function renderProfileCards(list) {
   $('#profiles').innerHTML = (list || []).map((p) => {
     const sw = PALETTE.map((c) => '<button class="' + (c === p.color ? 'on' : '') + '" data-color="' + c + '" style="background:' + c + '" title="' + c + '"></button>').join('');
     return '<div class="row acct-row" data-profile="' + esc(p.id) + '">' +

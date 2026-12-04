@@ -12,7 +12,8 @@
   background: transparent; color: var(--text-2); font-weight: 550; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #folders button:hover { background: var(--hover); color: var(--text); }
 #folders button.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
-#folders .n { margin-left: auto; color: var(--text-3); font-size: 11px; font-weight: 500; }
+#folders button > span:not(.n) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#folders .n { margin-left: auto; flex: none; color: var(--text-3); font-size: 11px; font-weight: 500; }
 @media (max-width: 720px) { #folders { display: none; } }
 .list-item .avatar { width: 32px; height: 32px; }
 .edit { display: flex; gap: 8px; padding: 8px; align-items: center; }
@@ -115,10 +116,28 @@ file.onchange = async () => {
   const f = file.files[0];
   if (!f) return;
   const doc = new DOMParser().parseFromString(await f.text(), 'text/html');
+  // Folders: each <DL> list sits in a <DT> whose <H3> names it. The exported bookmarks bar
+  // (PERSONAL_TOOLBAR_FOLDER) becomes Searchable's; loose bookmarks go to "Other bookmarks"
+  // (not onto the bar).
+  const importFolder = (a) => {
+    const parts = [];
+    let bar = false;
+    for (let dl = a.closest('dl'); dl; ) {
+      const dt = dl.parentElement && dl.parentElement.tagName === 'DT' ? dl.parentElement : null;
+      const h = dt && [...dt.children].find((c) => c.tagName === 'H3');
+      if (!h) break;
+      if (h.hasAttribute('personal_toolbar_folder')) bar = true;
+      parts.unshift((h.textContent.trim() || 'Folder').replace(/ \/ /g, ' - '));
+      dl = dt.parentElement && dt.parentElement.closest('dl');
+    }
+    if (!parts.length) return 'Other bookmarks';
+    if (bar) parts[0] = 'Bookmarks bar';
+    return parts.join(' / ');
+  };
   const batch = [];
   for (const a of doc.querySelectorAll('a[href]')) {
     const href = a.getAttribute('href');
-    if (/^https?:|^file:/i.test(href)) batch.push({ url: href, title: a.textContent.trim() });
+    if (/^https?:|^file:/i.test(href)) batch.push({ url: href, title: a.textContent.trim(), folder: importFolder(a) });
   }
   file.value = '';
   send({ c: 'bookmarkImport', items: batch });
@@ -132,7 +151,16 @@ document.getElementById('export').onclick = () => {
   a.download = 'searchable-bookmarks.html';
   a.click();
 };
-onMessage((m) => { if (m.t === 'bookmarks') { items = m.items || []; renderFolders(); render(); } });
+onMessage((m) => {
+  if (m.t !== 'bookmarks') return;
+  items = m.items || [];
+  // The folder being shown may be gone (its last bookmark deleted or moved).
+  if (folder && !items.some((b) => folderOf(b) === folder || folderOf(b).startsWith(folder + ' / '))) folder = '';
+  // An entry being edited stays only while it exists.
+  if (editing && !items.some((b) => b.url === editing)) editing = null;
+  renderFolders();
+  render();
+});
 send({ c: 'bookmarks' });
 </script>
 </body>

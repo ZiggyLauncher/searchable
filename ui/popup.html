@@ -5,6 +5,8 @@
 <style>
 /*COMMON_CSS*/
 html, body { background: var(--surface); overflow: hidden; }
+/* Taller than the screen (the window never is, see place_popup): the popup scrolls. */
+body.scroll { overflow-y: auto; height: 100vh; scrollbar-width: thin; }
 #root { padding: 6px; width: 260px; }
 #root:empty { padding: 0; }
 .mi {
@@ -282,7 +284,7 @@ function dlStatus(d) {
   let status;
   if (d.held) status = 'This kind of file can harm your computer. Keep it?';
   else if (d.state === 'progress') status = (d.total > 0 ? fmtSize(d.received) + ' of ' + fmtSize(d.total) : fmtSize(d.received)) + (d.eta >= 0 ? ' \u00b7 ' + fmtEta(d.eta) : '');
-  else if (d.state === 'paused') status = 'Paused \u00b7 ' + fmtSize(d.received) + (d.total > 0 ? ' of ' + fmtSize(d.total) : '');
+  else if (d.state === 'paused') status = (d.reason ? 'Interrupted (' + d.reason + ')' : 'Paused') + ' \u00b7 ' + fmtSize(d.received) + (d.total > 0 ? ' of ' + fmtSize(d.total) : '');
   else if (d.state === 'done') status = d.exists ? (fmtSize(d.total) || 'Done') + (d.host ? ' \u00b7 ' + d.host : '') : 'Deleted';
   else if (d.state === 'cancelled') status = d.reason || 'Cancelled';
   else status = 'Failed' + (d.reason ? ' · ' + d.reason : '');
@@ -329,9 +331,13 @@ function sizeOf() {
   root.style.setProperty('transform', 'none', 'important');
   const r = root.getBoundingClientRect();
   root.style.removeProperty('transform');
+  document.body.classList.toggle('scroll', r.height > screen.availHeight);
   return r;
 }
 function render(animate) {
+  // Rows only play their entrance when the popup appears, not on every update (typing).
+  if (!animate) root.classList.remove('anim');
+  else document.body.scrollTop = 0;
   root.style.width = width + 'px';
   root.classList.toggle('tipmode', kind === 'tip');
   if (kind === 'tip') {
@@ -391,7 +397,8 @@ function render(animate) {
       document.getElementById('fp').onclick = () => send({ c: 'findPrev' });
       document.getElementById('fx').onclick = () => send({ c: 'findClose' });
       root.onkeydown = (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); send({ c: e.shiftKey ? 'findPrev' : 'findNext' }); }
+        // Enter on a focused button presses that button (Previous, Next, Close).
+        if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); send({ c: e.shiftKey ? 'findPrev' : 'findNext' }); }
         else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'findClose' }); }
       };
     }
@@ -427,7 +434,7 @@ function render(animate) {
     document.getElementById('ac-save').onclick = save;
     document.getElementById('ac-cancel').onclick = () => send({ c: 'hide' });
     root.onkeydown = (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); save(); }
       else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
     };
   }
@@ -438,7 +445,7 @@ function render(animate) {
     document.getElementById('bm-done').onclick = saveBookmark;
     document.getElementById('bm-remove').onclick = () => send({ c: 'bmRemove', url: bm.url });
     root.onkeydown = (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); saveBookmark(); }
+      if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); saveBookmark(); }
       else if (e.key === 'Escape') { e.preventDefault(); send({ c: 'hide' }); }
     };
   }

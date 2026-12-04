@@ -93,6 +93,17 @@ pub fn host_of(url: &str) -> String {
     host.to_ascii_lowercase()
 }
 
+/// Host and port of a URL ("localhost:3000"), lowercase, without any user name.
+pub fn authority_of(url: &str) -> String {
+    let rest = match url.find("://") {
+        Some(i) => &url[i + 3..],
+        None => return String::new(),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth).to_ascii_lowercase()
+}
+
 pub fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {

@@ -83,6 +83,14 @@ clear.onclick = () => {
   }
   armed = false;
   clear.lastChild.textContent = 'Clear history';
+  // Everything is gone, whatever the search box says: the list empties now (the host answers
+  // for an empty search, which a search in the box would otherwise ignore).
+  clearTimeout(timer);
+  query = '';
+  q.value = '';
+  items = [];
+  more.style.display = 'none';
+  render();
   send({ c: 'historyClear' });
   toast('History cleared');
 };

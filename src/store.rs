@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::{data_dir, host_of, log, now_ms, write_atomic};
+use crate::util::{authority_of, data_dir, log, now_ms, write_atomic};
 
 fn path(name: &str) -> PathBuf {
     data_dir().join(name)
@@ -336,7 +336,8 @@ impl History {
             if !(it.url.starts_with("http://") || it.url.starts_with("https://")) {
                 continue;
             }
-            let host = host_of(&it.url);
+            // One tile per site and port (localhost:3000 and localhost:8080 are different sites).
+            let host = authority_of(&it.url);
             let e = by_host.entry(host).or_insert((0, it));
             e.0 += it.visits;
             if it.url.len() < e.1.url.len() {
@@ -348,9 +349,10 @@ impl History {
         v.into_iter()
             .take(n)
             .map(|(_, it)| {
-                let host = host_of(&it.url);
+                let host = authority_of(&it.url);
                 let origin = format!("{}://{}/", if it.url.starts_with("https") { "https" } else { "http" }, host);
-                (origin, host.trim_start_matches("www.").to_string())
+                let name = host.strip_prefix("www.").unwrap_or(&host).to_string();
+                (origin, name)
             })
             .collect()
     }
@@ -520,6 +522,16 @@ pub fn load_session() -> Vec<SessWindow> {
 
 pub fn save_session(s: &[SessWindow]) {
     save("session.json", s.to_vec())
+}
+
+/// Browsing data cleared while an account wasn't open: account id -> what to clear (engine
+/// data kinds), done the next time that account's data is opened.
+pub fn load_pending_clear() -> HashMap<String, i32> {
+    load("pending-clear.json")
+}
+
+pub fn save_pending_clear(v: &HashMap<String, i32>) {
+    save("pending-clear.json", v.clone())
 }
 
 /// Extensions we installed ourselves: id -> folder.

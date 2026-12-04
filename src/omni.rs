@@ -56,17 +56,20 @@ fn frecency(visits: u32, ts: u64, now: u64) -> f64 {
     2.5 * (visits as f64).ln_1p() + 4.0 / (1.0 + age_days / 7.0)
 }
 
-/// Host of a lowercase URL as a slice (no allocation).
+/// Host and port of a lowercase URL as a slice (no allocation): "localhost:3000".
 fn host_slice(url_l: &str) -> &str {
     let rest = url_l.split_once("://").map(|(_, r)| r).unwrap_or("");
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let auth = &rest[..end];
-    let auth = auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth);
-    auth.split(':').next().unwrap_or("")
+    auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth)
 }
 
 pub fn rank(history: &History, bookmarks: &Bookmarks, text: &str, use_history: bool, limit: usize) -> Ranked {
-    let q = text.trim().to_lowercase();
+    let raw = text.trim().to_lowercase();
+    // Stored addresses are compared without "https://" and "www.", so the typed text is too
+    // ("www.git" finds github.com); the part removed is put back in front of the completion.
+    let q = strip(&raw).to_string();
+    let prefix = raw[..raw.len() - q.len()].to_string();
     let mut out = Ranked { matches: Vec::new(), autocomplete: None };
     if q.is_empty() {
         return out;
@@ -146,11 +149,16 @@ pub fn rank(history: &History, bookmarks: &Bookmarks, text: &str, use_history: b
     v.retain(|m| seen.insert(strip(&m.url.to_lowercase()).trim_end_matches('/').to_string()));
     v.truncate(limit);
 
-    // Inline autocomplete: only when the best match starts with exactly what was typed.
+    // Inline autocomplete: only when the best match starts with exactly what was typed (and is
+    // on the scheme typed, if one was).
     if !has_space {
         if let Some(top) = v.first() {
             let s = strip(&top.url.to_lowercase()).to_string();
-            if s.starts_with(q.as_str()) {
+            let scheme_ok = match prefix.find("://") {
+                Some(i) => top.url.to_lowercase().starts_with(&prefix[..i + 3]),
+                None => true,
+            };
+            if scheme_ok && s.starts_with(q.as_str()) {
                 let host_end = s.find('/').unwrap_or(s.len());
                 let completion = if q.contains('/') || host_end <= q.len() {
                     s.trim_end_matches('/').to_string()
@@ -167,7 +175,7 @@ pub fn rank(history: &History, bookmarks: &Bookmarks, text: &str, use_history: b
                         let auth = if auth.is_empty() { host_of(&top.url) } else { auth.to_string() };
                         format!("{scheme}://{auth}/")
                     };
-                    out.autocomplete = Some((completion, url));
+                    out.autocomplete = Some((format!("{prefix}{completion}"), url));
                 }
             }
         }
@@ -206,4 +214,52 @@ pub fn spawn_remote(engine_id: &str, query: String, win: u64) {
             .unwrap_or_default();
         bg::send(BgMsg::Remote { win, query, list });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hist(urls: &[(&str, u32)]) -> History {
+        let mut h = History::default();
+        for (u, n) in urls {
+            for _ in 0..*n {
+                h.visit(u, "");
+            }
+        }
+        h
+    }
+
+    fn none() -> Bookmarks {
+        Bookmarks { items: Vec::new(), rev: Default::default() }
+    }
+
+    #[test]
+    fn typed_scheme_and_www_still_match() {
+        let h = hist(&[("https://github.com/rust-lang/rust", 3), ("https://www.github.com/", 1)]);
+        for typed in ["git", "www.git", "https://git", "https://www.git", "WWW.Git"] {
+            let r = rank(&h, &none(), typed, true, 7);
+            assert!(!r.matches.is_empty(), "{typed}: no matches");
+            let (c, url) = r.autocomplete.expect(typed);
+            assert!(c.starts_with(&typed.to_lowercase()), "{typed}: completion {c}");
+            assert!(url.starts_with("https://"), "{typed}: {url}");
+        }
+        // A typed scheme the page isn't on gives no completion.
+        assert!(rank(&h, &none(), "http://git", true, 7).autocomplete.is_none());
+        // Only a scheme or "www." matches nothing.
+        assert!(rank(&h, &none(), "https://", true, 7).matches.is_empty());
+    }
+
+    #[test]
+    fn ports_are_kept() {
+        let h = hist(&[("http://localhost:3000/app/one", 5), ("http://localhost:3000/app/two", 5)]);
+        let r = rank(&h, &none(), "loc", true, 7);
+        let (c, url) = r.autocomplete.expect("completion");
+        assert_eq!(c, "localhost:3000");
+        assert_eq!(url, "http://localhost:3000/");
+        assert!(r.matches.iter().all(|m| m.url.starts_with("http://localhost:3000/")), "a row lost the port");
+        let top = h.top_sites(4);
+        assert_eq!(top[0].0, "http://localhost:3000/");
+        assert_eq!(top[0].1, "localhost:3000");
+    }
 }

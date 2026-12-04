@@ -32,10 +32,24 @@ fn fetch(agent: &ureq::Agent, host: &str) -> Option<String> {
     let home = format!("https://{host}/");
     let mut base = home.clone();
     let mut candidates: Vec<(i32, String)> = Vec::new();
-    if let Ok(mut resp) = agent.get(&home).header("Accept", "text/html").call() {
+    // Asked like a browser opening the page (some sites refuse anything else).
+    let req = agent
+        .get(&home)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "none")
+        .header("Sec-Fetch-User", "?1")
+        .header("Upgrade-Insecure-Requests", "1");
+    if let Ok(mut resp) = req.call() {
         base = ureq::ResponseExt::get_uri(&resp).to_string();
-        if let Ok(html) = resp.body_mut().with_config().limit(1_500_000).read_to_string() {
-            candidates = icon_links(&html);
+        // The icons are declared in the head: the first 512 KB are plenty, whatever the
+        // page's size or text encoding.
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if resp.body_mut().as_reader().take(512 * 1024).read_to_end(&mut bytes).is_ok() || !bytes.is_empty() {
+            candidates = icon_links(&String::from_utf8_lossy(&bytes));
         }
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));

@@ -12,6 +12,8 @@ button { -webkit-app-region: no-drag; }
 
 /* ---------- Row 1: window controls + tabs ---------- */
 #strip { height: 40px; display: flex; align-items: center; min-width: 0; padding-left: 8px; }
+img { -webkit-user-drag: none; user-select: none; }
+.tab, .bm, .sb { touch-action: none; }
 
 #acct {
   flex: none; width: 36px; height: 32px; margin-right: 4px; padding: 0; border: none; border-radius: 10px;
@@ -25,7 +27,14 @@ button { -webkit-app-region: no-drag; }
   box-shadow: 0 0 0 2px var(--toolbar); }
 .tab.active .adot { box-shadow: 0 0 0 2px var(--tab-active); }
 .tab.has-acct .adot { display: block; }
-.tab.out { opacity: .35; }
+/* A tab dragged out of this window (it now lives in a window of its own). */
+.tab.out { display: none; }
+/* Closing tabs with the mouse: the others keep their width until the mouse leaves the strip. */
+#tabs.frozen .tab:not(.leaving) { flex: 0 0 var(--tabw); width: var(--tabw); max-width: var(--tabw); }
+#tabs.relax .tab { transition: flex-basis .2s cubic-bezier(.2,.8,.3,1), width .2s cubic-bezier(.2,.8,.3,1), max-width .2s cubic-bezier(.2,.8,.3,1), background .16s, color .16s, box-shadow .16s; }
+/* A link dragged over the strip: dropped onto a tab it opens there, else in a new tab here. */
+.tab.linkover { background: var(--press); }
+#linkmark { position: fixed; top: 7px; width: 2px; height: 26px; border-radius: 2px; background: var(--text); display: none; pointer-events: none; z-index: 5; }
 body.private #acct { display: none; }
 #url::selection { background: var(--sel); color: var(--text); }
 
@@ -278,6 +287,7 @@ body.side-right #side { --sx: 8px; }
     <button class="cap close" id="b-close" title="Close"><span>&#xE8BB;</span></button>
   </div>
 </div>
+<div id="linkmark"></div>
 <div id="bar">
   <button class="nav" id="back" title="Back (Alt+Left)"></button>
   <button class="nav" id="fwd" title="Forward (Alt+Right)"></button>
@@ -334,6 +344,12 @@ function dragZone(e) {
   if (e.detail === 2) send({ c: 'max' }); else send({ c: 'drag' });
 }
 $('#strip').addEventListener('mousedown', dragZone);
+// Right-click on the strip's free space: New tab / Reopen closed tab (as in Chrome).
+$('#strip').addEventListener('contextmenu', (e) => {
+  if (e.target.closest('.tab, button, #addr')) return;
+  e.preventDefault();
+  openPopup('menu', null, { c: 'stripMenu', x: e.clientX, y: e.clientY + 4 });
+});
 $('#bar').addEventListener('mousedown', dragZone);
 
 // ---------- Popups (menus / suggestions) ----------
@@ -461,8 +477,18 @@ function bmDown(e, listSel, itemSel, vertical) {
   if (!it || it.kind !== 'url') return;
   bmDrag = { el, it, x: e.clientX, y: e.clientY, moved: false, list: $(listSel), itemSel, vertical, before: undefined };
 }
+function bmCancel() {
+  const d = bmDrag;
+  bmDrag = null;
+  if (!d) return;
+  d.el.classList.remove('dragging');
+  d.list.querySelectorAll('.drop').forEach((x) => x.classList.remove('drop'));
+}
+document.addEventListener('pointercancel', bmCancel);
 document.addEventListener('pointermove', (e) => {
   if (!bmDrag) return;
+  // The button was released somewhere the toolbar didn't see: no drag (and nothing moves later).
+  if (!(e.buttons & 1)) { bmCancel(); return; }
   const d = bmDrag;
   if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) return;
   if (!d.moved) { d.moved = true; d.el.classList.add('dragging'); try { d.list.setPointerCapture(e.pointerId); } catch (_) {} }
@@ -525,10 +551,12 @@ function fitBar() {
   chips.forEach((c) => c.classList.remove('hidden'));
   more.classList.remove('show');
   const hide = () => {
-    const max = list.clientWidth;
+    // Both measured on screen (offsetLeft would count from the page, not from the list).
+    const lr = list.getBoundingClientRect();
+    const max = lr.left + list.clientWidth;
     let any = false;
     for (const c of chips) {
-      if (!c.classList.contains('hidden') && c.offsetLeft + c.offsetWidth > max - 2) { c.classList.add('hidden'); any = true; }
+      if (!c.classList.contains('hidden') && c.getBoundingClientRect().right > max - 2) { c.classList.add('hidden'); any = true; }
     }
     return any;
   };
@@ -632,6 +660,8 @@ function requestSuggest() {
   suggestQueued = true;
   requestAnimationFrame(() => {
     suggestQueued = false;
+    // Enter or a click elsewhere came first: no dropdown over the page any more.
+    if (!editing || document.activeElement !== url) return;
     const text = typed;
     if (!text.trim()) { if (popupOpen === 'suggest') send({ c: 'popupHide' }); suggestions = []; return; }
     const r = addr.getBoundingClientRect();
@@ -640,22 +670,32 @@ function requestSuggest() {
   });
 }
 let selMoved = false;
+let completion = null;
+// Typing through an input method (Chinese, Japanese...): the text being composed is not changed
+// under it (no autocompletion), and its own keys (Enter to commit, arrows) are left to it.
+let composing = false;
+url.addEventListener('compositionstart', () => { composing = true; });
+url.addEventListener('compositionend', () => { composing = false; typed = url.value; noAuto = true; requestSuggest(); });
 url.addEventListener('input', (e) => {
   editing = true;
   sel = 0;
   selMoved = false;
+  completion = null;
   suggestions = [];
   typed = url.value;
   // Never autocomplete right after deleting, or when typing in the middle of the text.
-  noAuto = !(e.inputType || '').startsWith('insert') || url.selectionEnd !== url.value.length;
+  noAuto = composing || e.isComposing || !(e.inputType || '').startsWith('insert') || url.selectionEnd !== url.value.length;
   requestSuggest();
 });
 url.addEventListener('keydown', (e) => {
+  if (composing || e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Enter') {
     e.preventDefault();
     // Enter opens what the box shows (typed text, or the visible completion); a suggestion only
     // when it was picked with the arrow keys.
-    const pick = popupOpen === 'suggest' && selMoved && suggestions[sel] ? suggestions[sel].url : url.value;
+    const pick = popupOpen === 'suggest' && selMoved && suggestions[sel] ? suggestions[sel].url
+      : completion && url.value === completion.value ? completion.url : url.value;
+    completion = null;
     if (!pick.trim()) return;
     send({ c: 'nav', text: pick, newTab: e.altKey });
     if (S) drafts.delete(S.active);
@@ -708,7 +748,7 @@ function createTab(id) {
   el.dataset.id = id;
   el.innerHTML = '<div class="fav"></div><div class="title"></div><button class="audio" tabindex="-1"></button><button class="x" tabindex="-1" title="Close tab (Ctrl+W)">' + icon('close', 13, 2) + '</button>';
   el.addEventListener('pointerdown', (e) => onTabDown(e, el, id));
-  el.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); send({ c: 'closeTab', id }); } });
+  el.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeByMouse(id); } });
   el.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
   el.addEventListener('contextmenu', (e) => { e.preventDefault(); openPopup('menu', null, { c: 'tabMenu', id, x: e.clientX, y: e.clientY + 4 }); });
   // Hovering a sleeping tab starts waking it, so it is ready by the time you click.
@@ -720,7 +760,7 @@ function createTab(id) {
   el.addEventListener('mouseleave', () => clearTimeout(warmTimer));
   const x = el.querySelector('.x'), au = el.querySelector('.audio');
   for (const b of [x, au]) b.addEventListener('pointerdown', (e) => e.stopPropagation());
-  x.addEventListener('click', (e) => { e.stopPropagation(); send({ c: 'closeTab', id }); });
+  x.addEventListener('click', (e) => { e.stopPropagation(); closeByMouse(id); });
   au.addEventListener('click', (e) => { e.stopPropagation(); send({ c: 'mute', id }); });
   return el;
 }
@@ -732,7 +772,13 @@ function setFav(el, t) {
     if (t.loading) fav.innerHTML = '<div class="spinner"></div>';
     else if (t.favicon) {
       const img = new Image();
-      img.onerror = () => { fav.innerHTML = icon('globe', 15) + '<span class="adot"></span>'; paintDot(el, t); };
+      // Only while this very icon is still the one shown (a newer icon or the spinner may
+      // already have replaced it when the error arrives).
+      img.onerror = () => {
+        if (fav.dataset.key !== key || img.parentNode !== fav) return;
+        fav.innerHTML = icon('globe', 15) + '<span class="adot"></span>';
+        paintDot(el, t);
+      };
       img.src = t.favicon;
       fav.replaceChildren(img);
     } else fav.innerHTML = icon(t.internal ? 'home' : 'globe', 15);
@@ -766,7 +812,7 @@ function renderTabs() {
     if (!ids.has(id)) {
       tabEls.delete(id);
       el.classList.add('leaving');
-      setTimeout(() => el.remove(), 170);
+      setTimeout(() => { el.remove(); fitTabs(); }, 170);
     }
   }
   let prev = null;
@@ -775,8 +821,13 @@ function renderTabs() {
     if (!el) {
       el = createTab(t.id);
       tabEls.set(t.id, el);
-      if (!firstRender) { el.classList.add('new'); setTimeout(() => el.classList.remove('new'), 220); }
+      // A tab dragged in from another window appears under the mouse at once.
+      const held = S.drag && S.drag.id === t.id;
+      if (!firstRender && !held) { el.classList.add('new'); setTimeout(() => { el.classList.remove('new'); fitTabs(); }, 220); }
     }
+    // This window's tab being dragged out is no longer shown here (unless it is the only one:
+    // then the window itself moves).
+    el.classList.toggle('out', !!fwd && fwd.id === t.id && S.tabs.length > 1);
     updateTab(el, t);
     let target = prev ? prev.nextSibling : tabsEl.firstChild;
     while (target && target.classList && target.classList.contains('leaving')) target = target.nextSibling;
@@ -785,7 +836,7 @@ function renderTabs() {
   }
   firstRender = false;
   requestAnimationFrame(() => {
-    for (const el of tabEls.values()) if (!el.classList.contains('new')) el.classList.toggle('narrow', el.offsetWidth < 76);
+    fitTabs();
     const a = tabEls.get(S.active);
     if (a) {
       const r = a.getBoundingClientRect(), c = tabsEl.getBoundingClientRect();
@@ -794,66 +845,282 @@ function renderTabs() {
     }
   });
 }
-new ResizeObserver(() => { for (const el of tabEls.values()) el.classList.toggle('narrow', el.offsetWidth < 76); }).observe(tabsEl);
+// Narrow tabs show only their icon: below what the title, icon and buttons need (more with the
+// speaker button). Measured again once open/close animations end.
+function fitTabs() {
+  for (const el of tabEls.values()) {
+    if (el.classList.contains('new')) continue;
+    const need = el.classList.contains('audible') || el.classList.contains('muted') ? 98 : 76;
+    el.classList.toggle('narrow', el.offsetWidth < need);
+  }
+}
+new ResizeObserver(fitTabs).observe(tabsEl);
 tabsEl.addEventListener('wheel', (e) => { tabsEl.scrollLeft += e.deltaY + e.deltaX; e.preventDefault(); }, { passive: false });
 
+// ---------- Dragging tabs (as in Chrome) ----------
+// Along the strip the tab follows the mouse and the others slide aside. Dragged out of the strip
+// (15 px above or below it, or past the window's side), Searchable takes over: the tab gets a
+// window of its own that follows the mouse (the window itself moves when the tab is its only
+// one), and held over a window's strip it joins that strip, where this code shows it following
+// the mouse. Esc puts everything back.
+const STRIP_H = 40, DETACH = 15;
+window.noTips = () => !!(drag && drag.moved) || !!fwd;
+// A tab of this window dragged out: the mouse is reported to Searchable until the button is up.
+let fwd = null, moveQueued = false;
 function onTabDown(e, el, id) {
   if (e.button !== 0) return;
+  // A drag shown here whose end never arrived is over (a press starts anew).
+  if (drag) endShownDrag(false);
+  fwd = null;
   if (S && S.active !== id) send({ c: 'activate', id });
-  drag = { el, id, startX: e.clientX, moved: false, pointer: e.pointerId };
-  el.setPointerCapture(e.pointerId);
+  const r = el.getBoundingClientRect();
+  drag = { el, id, startX: e.clientX, startY: e.clientY, gx: e.clientX - r.left, gy: e.clientY - r.top, tx: 0, moved: false, pointer: e.pointerId, remote: false, touch: e.pointerType !== 'mouse' };
+  try { el.setPointerCapture(e.pointerId); } catch (_) {}
 }
-let moveQueued = false;
-document.addEventListener('pointermove', (e) => {
-  if (!drag || e.pointerId !== drag.pointer) return;
-  // Far above/below the tab strip, or outside the window: the tab is being dragged out.
-  const outside = e.clientY < -30 || e.clientY > 40 + 70 || e.clientX < -30 || e.clientX > window.innerWidth + 30;
-  if (outside !== !!drag.out && (drag.moved || outside)) {
-    drag.out = outside;
-    drag.moved = true;
-    drag.el.classList.toggle('out', outside);
-    drag.el.style.transform = '';
-    const t = S && S.tabs.find((v) => v.id === drag.id);
-    send(outside ? { c: 'dragOut', id: drag.id, title: t ? t.title : '', favicon: t ? t.favicon : '' } : { c: 'dragIn' });
+// Runs `change` (which reorders tabs) and slides the tabs that moved from their old places.
+function flip(change) {
+  const before = new Map();
+  for (const el of tabsEl.children) before.set(el, el.getBoundingClientRect().left);
+  change();
+  for (const [el, x] of before) {
+    if ((drag && el === drag.el) || !el.isConnected || el.classList.contains('leaving')) continue;
+    const dx = x - el.getBoundingClientRect().left;
+    if (Math.abs(dx) >= 1) el.animate([{ transform: 'translateX(' + dx + 'px)' }, { transform: 'none' }], { duration: 180, easing: 'cubic-bezier(.2,.8,.3,1)' });
   }
-  if (drag.out) {
-    if (!moveQueued) { moveQueued = true; requestAnimationFrame(() => { moveQueued = false; send({ c: 'dragMove' }); }); }
+}
+function sibling(n, dir) {
+  while (n && n.classList.contains('leaving')) n = n[dir];
+  return n;
+}
+// The dragged tab with the mouse at x: it follows along the strip (kept within it), and takes
+// the place it is over - the tabs it passes slide aside.
+function dragFollow(x) {
+  const d = drag, el = d.el;
+  const box = tabsEl.getBoundingClientRect(), w = el.offsetWidth;
+  // Near either end of a strip with more tabs than fit, it scrolls (while the mouse stays there).
+  d.lastX = x;
+  const edge = x < box.left + 24 ? -1 : x > box.right - 24 ? 1 : 0;
+  if (edge && !d.edge) requestAnimationFrame(edgeScroll);
+  d.edge = edge;
+  const left = Math.max(box.left, Math.min(x - d.gx, box.right - w));
+  const mid = left + w / 2;
+  const was = el.nextElementSibling;
+  for (let i = 0; i < 1000; i++) {
+    const home = el.getBoundingClientRect().left - d.tx;
+    const next = sibling(el.nextElementSibling, 'nextElementSibling');
+    const prev = sibling(el.previousElementSibling, 'previousElementSibling');
+    // It takes a neighbour's place once its middle is nearer that place than its own (half a
+    // tab over). The others move (moving the dragged tab itself would lose the mouse it holds).
+    if (next && mid > home + w / 2 + (next.offsetLeft - el.offsetLeft - w + next.offsetWidth) / 2) flip(() => tabsEl.insertBefore(next, el));
+    else if (prev && mid < home + w / 2 - (el.offsetLeft - prev.offsetLeft) / 2) flip(() => tabsEl.insertBefore(prev, el.nextSibling));
+    else break;
+  }
+  d.tx = left - (el.getBoundingClientRect().left - d.tx);
+  el.style.transform = 'translateX(' + d.tx + 'px)';
+  // A tab held here from another window: Searchable keeps its place in step (the button may go
+  // up anywhere, any time).
+  if (d.remote && el.nextElementSibling !== was) {
+    const next = sibling(el.nextElementSibling, 'nextElementSibling');
+    send({ c: 'moveTab', id: d.id, before: next && next.dataset.id ? +next.dataset.id : null });
+  }
+}
+function edgeScroll() {
+  const d = drag;
+  if (!d || !d.edge) return;
+  const max = tabsEl.scrollWidth - tabsEl.clientWidth, was = tabsEl.scrollLeft;
+  tabsEl.scrollLeft = Math.max(0, Math.min(max, was + d.edge * 9));
+  if (tabsEl.scrollLeft === was) { d.edge = 0; return; }
+  dragFollow(d.lastX);
+  if (drag === d && d.edge) requestAnimationFrame(edgeScroll);
+}
+// The dragged tab glides from where it is held into its place.
+function settle(d) {
+  d.el.classList.remove('dragging');
+  d.el.style.transform = '';
+  if (Math.abs(d.tx) >= 1 && d.el.isConnected) d.el.animate([{ transform: 'translateX(' + d.tx + 'px)' }, { transform: 'none' }], { duration: 160, easing: 'cubic-bezier(.2,.8,.3,1)' });
+}
+// Reports where the dragged tab was put down: before which tab (closing ones don't count).
+function commitDrag(d) {
+  const next = sibling(d.el.nextElementSibling, 'nextElementSibling');
+  const before = next && next.dataset.id ? +next.dataset.id : null;
+  send({ c: 'moveTab', id: d.id, before });
+  // A state that waited for the drag gets the tab where it was put.
+  if (pendingState && pendingState.tabs) {
+    const tabs = pendingState.tabs, i = tabs.findIndex((t) => t.id === d.id);
+    if (i >= 0) {
+      const [t] = tabs.splice(i, 1);
+      const j = before == null ? -1 : tabs.findIndex((x) => x.id === before);
+      tabs.splice(j < 0 ? tabs.length : j, 0, t);
+    }
+  }
+}
+// A state that waited for a drag to end (what it says of that drag is over by now).
+function applyPending() {
+  if (pendingState) { const s = pendingState; pendingState = null; s.drag = null; apply(s); }
+}
+// Ends a drag shown in this strip. `keep`: the tab stays where it was put (else it goes back).
+function endShownDrag(keep) {
+  const d = drag;
+  if (!d) return;
+  drag = null;
+  if (d.remote && !keep) {
+    // Searchable took it away (or back): the window's new state follows.
+    d.el.classList.remove('dragging');
+    d.el.style.transform = '';
+    d.el.classList.add('out');
+    pendingState = null;
     return;
   }
-  const dx = e.clientX - drag.startX;
-  if (!drag.moved && Math.abs(dx) < 5) return;
-  drag.moved = true;
-  const el = drag.el;
-  el.classList.add('dragging');
-  const gap = 3;
-  const r = el.getBoundingClientRect();
-  const mid = r.left + r.width / 2;
-  const next = el.nextElementSibling, prev = el.previousElementSibling;
-  if (next && dx > 0) {
-    const nr = next.getBoundingClientRect();
-    if (mid > nr.left + nr.width / 2) { tabsEl.insertBefore(next, el); drag.startX += nr.width + gap; }
-  } else if (prev && dx < 0) {
-    const pr = prev.getBoundingClientRect();
-    if (mid < pr.left + pr.width / 2) { tabsEl.insertBefore(el, prev); drag.startX -= pr.width + gap; }
-  }
-  el.style.transform = 'translateX(' + (e.clientX - drag.startX) + 'px)';
-});
-function endDrag(e) {
-  if (!drag || e.pointerId !== drag.pointer) return;
-  const d = drag;
-  drag = null;
-  d.el.classList.remove('dragging', 'out');
-  d.el.style.transform = '';
-  if (d.out) {
-    send({ c: 'dropOut', id: d.id });
-  } else if (d.moved) {
-    const index = Array.prototype.indexOf.call(tabsEl.children, d.el);
-    send({ c: 'moveTab', id: d.id, index });
-  }
-  if (pendingState) { const s = pendingState; pendingState = null; apply(s); }
+  settle(d);
+  if (keep && d.moved) commitDrag(d);
+  if (pendingState) applyPending();
+  else if (S && !keep) flip(() => renderTabs());
 }
-document.addEventListener('pointerup', endDrag);
-document.addEventListener('pointercancel', endDrag);
+// A drag the toolbar no longer gets the end of (Alt+Tab, a box taking the focus, the button
+// released elsewhere) is called off: the tab goes back to its place.
+function cancelDrag() {
+  const d = drag;
+  if (!d || d.remote) return;
+  if (d.moved) send({ c: 'dragEnd', id: d.id });
+  endShownDrag(false);
+}
+window.addEventListener('blur', () => { cancelDrag(); bmCancel(); });
+// Images and links in the toolbar are never dragged by the browser itself (grabbing a tab by
+// its icon would start an image drag instead of moving the tab).
+document.addEventListener('dragstart', (e) => e.preventDefault());
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && drag && !drag.remote && drag.moved) { e.preventDefault(); cancelDrag(); } });
+// The tab leaves the strip: Searchable follows the mouse from here.
+function dragOut() {
+  const d = drag;
+  const only = !S || S.tabs.length === 1;
+  const r = tabsEl.getBoundingClientRect(), er = d.el.getBoundingClientRect();
+  const x0 = only ? er.left - d.tx : r.left + (parseFloat(getComputedStyle(tabsEl).paddingLeft) || 0);
+  drag = null;
+  fwd = { pointer: d.pointer, id: d.id, touch: !!d.touch };
+  try { tabsEl.setPointerCapture(d.pointer); } catch (_) {}
+  d.el.classList.remove('dragging');
+  d.el.style.transform = '';
+  if (!only) flip(() => { d.el.classList.add('out'); if (S) renderTabs(); });
+  send({ c: 'dragOut', id: d.id, gx: d.gx, gy: d.gy, x0, y0: er.top, touch: !!d.touch });
+  applyPending();
+}
+document.addEventListener('pointermove', (e) => {
+  if (fwd && e.pointerId === fwd.pointer) {
+    if (!moveQueued) { moveQueued = true; requestAnimationFrame(() => { moveQueued = false; if (fwd) send({ c: 'dragMove' }); }); }
+    return;
+  }
+  const d = drag;
+  if (!d || d.remote || e.pointerId !== d.pointer) return;
+  if (!(e.buttons & 1)) { cancelDrag(); return; }
+  if (!d.moved && Math.abs(e.clientX - d.startX) < 5 && Math.abs(e.clientY - d.startY) < 5) return;
+  // The only tab moves its window; away from the strip, a tab gets a window of its own.
+  const out = e.clientY < -DETACH || e.clientY > STRIP_H + DETACH || e.clientX < 0 || e.clientX >= innerWidth;
+  if (out || !S || S.tabs.length === 1) { dragOut(); return; }
+  if (!d.moved) {
+    d.moved = true;
+    d.el.classList.add('dragging');
+    d.el.getAnimations().forEach((a) => a.cancel());
+    send({ c: 'dragStart', id: d.id, touch: !!d.touch });
+  }
+  dragFollow(e.clientX);
+});
+document.addEventListener('pointerup', (e) => {
+  if (fwd && e.pointerId === fwd.pointer) {
+    const id = fwd.id;
+    fwd = null;
+    send({ c: 'dropOut', id });
+    return;
+  }
+  const d = drag;
+  if (!d || d.remote || e.pointerId !== d.pointer) return;
+  endShownDrag(true);
+});
+// The browser took the pointer over (a touch pan, a native drag): the drag is called off.
+document.addEventListener('pointercancel', (e) => {
+  if (drag && !drag.remote && e.pointerId === drag.pointer) cancelDrag();
+  // A finger lifted while the tab is out (with a mouse, Searchable watches the button itself).
+  if (fwd && fwd.touch && e.pointerId === fwd.pointer) { const id = fwd.id; fwd = null; send({ c: 'dropOut', id }); }
+});
+// A tab from another window held over this strip at x (Searchable follows the mouse).
+function heldHere(m) {
+  if (drag && drag.id !== m.id) return;
+  if (!drag) {
+    const el = tabEls.get(m.id);
+    if (!el) return;
+    el.classList.remove('out', 'new');
+    el.getAnimations().forEach((a) => a.cancel());
+    el.classList.add('dragging');
+    drag = { el, id: m.id, gx: Math.max(0, Math.min(+m.gx || 0, el.offsetWidth)), tx: 0, moved: true, remote: true };
+  }
+  if (Number.isFinite(+m.x)) dragFollow(+m.x);
+}
+// Closing tabs with the mouse: the others keep their width (the next tab's close button comes
+// under the mouse) until the mouse leaves the strip.
+function closeByMouse(id) {
+  const keep = [...tabsEl.children].find((x) => x.dataset.id != id && !x.classList.contains('leaving'));
+  if (keep && !tabsEl.classList.contains('frozen') && keep.offsetWidth < 209) {
+    tabsEl.style.setProperty('--tabw', keep.offsetWidth + 'px');
+    tabsEl.classList.remove('relax');
+    tabsEl.classList.add('frozen');
+  }
+  send({ c: 'closeTab', id });
+}
+let relaxTimer = 0;
+$('#strip').addEventListener('mouseleave', () => {
+  if (!tabsEl.classList.contains('frozen')) return;
+  tabsEl.classList.add('relax');
+  tabsEl.classList.remove('frozen');
+  clearTimeout(relaxTimer);
+  relaxTimer = setTimeout(() => { tabsEl.classList.remove('relax'); fitTabs(); }, 260);
+});
+// Links (and text) dragged over the strip: onto the middle of a tab it opens there, else in a
+// new tab at that place (a mark shows where).
+const linkMark = $('#linkmark');
+function linkSpot(e) {
+  const tabs = [...tabsEl.children].filter((x) => !x.classList.contains('leaving') && !x.classList.contains('out'));
+  for (const el of tabs) {
+    const r = el.getBoundingClientRect();
+    if (e.clientX < r.left + r.width / 4) return { before: +el.dataset.id, x: r.left - 2.5 };
+    if (e.clientX <= r.right - r.width / 4) return { onto: +el.dataset.id, el };
+  }
+  const last = tabs[tabs.length - 1];
+  return { before: null, x: last ? last.getBoundingClientRect().right + 0.5 : tabsEl.getBoundingClientRect().left + 2 };
+}
+function linkTypes(e) {
+  const t = e.dataTransfer && e.dataTransfer.types;
+  return !!t && (t.includes('text/uri-list') || t.includes('text/plain')) && !drag && !fwd;
+}
+function clearLinkMark() {
+  linkMark.style.display = 'none';
+  tabsEl.querySelectorAll('.linkover').forEach((x) => x.classList.remove('linkover'));
+}
+$('#strip').addEventListener('dragover', (e) => {
+  if (!linkTypes(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'link';
+  const s = linkSpot(e);
+  tabsEl.querySelectorAll('.linkover').forEach((x) => { if (x !== s.el) x.classList.remove('linkover'); });
+  if (s.el) { s.el.classList.add('linkover'); linkMark.style.display = 'none'; }
+  else { linkMark.style.left = Math.round(s.x) + 'px'; linkMark.style.display = 'block'; }
+});
+$('#strip').addEventListener('dragleave', (e) => { if (!e.relatedTarget || !$('#strip').contains(e.relatedTarget)) clearLinkMark(); });
+$('#strip').addEventListener('drop', (e) => {
+  clearLinkMark();
+  if (!linkTypes(e)) return;
+  e.preventDefault();
+  const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
+  const s = linkSpot(e);
+  if (text) send({ c: 'dropLink', text, onto: s.onto == null ? null : s.onto, before: s.before == null ? null : s.before });
+});
+// Dropped on the address bar: the page goes there (as in Chrome).
+addr.addEventListener('dragover', (e) => { if (linkTypes(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'link'; } });
+addr.addEventListener('drop', (e) => {
+  if (!linkTypes(e)) return;
+  e.preventDefault();
+  const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
+  if (text && S) send({ c: 'dropLink', text, onto: S.active });
+});
+document.addEventListener('dragend', clearLinkMark);
 
 // ---------- State ----------
 function apply(state) {
@@ -878,6 +1145,8 @@ function apply(state) {
   const mk = S.max ? '' : '';
   if (mx.firstChild.textContent !== mk) { mx.firstChild.textContent = mk; mx.title = S.max ? 'Restore' : 'Maximize'; }
   renderTabs();
+  // A tab dragged in from another window, held over this strip.
+  if (S.drag) heldHere(S.drag);
   const nav = S.nav || {};
   $('#back').disabled = !nav.back;
   $('#fwd').disabled = !nav.fwd;
@@ -911,20 +1180,54 @@ onMessage((m) => {
   switch (m.t) {
     case 'state': apply(m); break;
     case 'focusAddress':
+      // Asked while typing for another tab (Ctrl+T mid-typing): that text is parked on its tab,
+      // so the coming state of the new tab doesn't take the focus away again.
+      if (editing && S) {
+        keepDraft(S.active, S.nav.raw);
+        editing = false;
+        completion = null;
+        if (popupOpen === 'suggest') send({ c: 'popupHide' });
+      }
       url.focus();
       url.select();
       break;
     case 'suggestions':
       if (m.text === typed && document.activeElement === url) {
+        // Rows can arrive later (the search engine's): the row picked with the arrow keys stays
+        // picked, wherever it now is.
+        const picked = selMoved && suggestions[sel] ? suggestions[sel].url : null;
         suggestions = m.items || [];
         if (m.fresh) sel = 0;
-        if (m.fresh && !noAuto && m.autocomplete && m.autocomplete.toLowerCase().startsWith(typed.toLowerCase())
+        else if (picked) {
+          const i = suggestions.findIndex((s) => s.url === picked);
+          if (i >= 0) { if (i !== sel) { sel = i; send({ c: 'suggestSel', i }); } }
+          else { sel = 0; selMoved = false; send({ c: 'suggestSel', i: 0 }); }
+        } else if (sel >= suggestions.length) sel = 0;
+        if (m.fresh && !noAuto && !composing && m.autocomplete && m.autocomplete.toLowerCase().startsWith(typed.toLowerCase())
             && url.value === typed && url.selectionEnd === url.value.length) {
           url.value = typed + m.autocomplete.slice(typed.length);
           url.setSelectionRange(typed.length, url.value.length);
+          // Enter on this completion opens the very page it stands for (the first row), not
+          // the text shown (which has no scheme, and may differ in case).
+          completion = suggestions[0] && suggestions[0].url ? { value: url.value, url: suggestions[0].url } : null;
         }
         suggestions.slice(0, 2).forEach((s) => warmOrigin(s.url));
       }
+      break;
+    case 'picked':
+      // A suggestion was clicked: what was typed has been used, not parked as a draft.
+      if (S) drafts.delete(S.active);
+      editing = false;
+      completion = null;
+      if (popupOpen === 'suggest') popupOpen = null;
+      break;
+    case 'dragHover': heldHere(m); break;
+    case 'dragLeave': if (drag && drag.remote && drag.id === m.id) endShownDrag(false); break;
+    case 'dragDone':
+    case 'dragCancel':
+      // The button went up (the tab stays where it is) or Esc (it goes back).
+      if (fwd && fwd.id === m.id) fwd = null;
+      if (drag && drag.id === m.id) endShownDrag(m.t === 'dragDone');
       break;
     case 'bar': renderBar(m); break;
     case 'star': starClick(); break;
@@ -933,9 +1236,10 @@ onMessage((m) => {
       // Only the close of what the toolbar opened last counts (an older one may arrive late).
       if (m.kind === 'suggest') { if (popupOpen === 'suggest') popupOpen = null; break; }
       if (m.seq && m.seq !== uiSeq) break;
-      if (popupOpen === 'suggest') break;
-      popupOpen = null; openFrom = null;
+      // The menu's button is no longer "open" either way (suggestions may have replaced it).
+      openFrom = null;
       document.querySelectorAll('.nav.open, #acct.open').forEach((b) => b.classList.remove('open'));
+      if (popupOpen !== 'suggest') popupOpen = null;
       break;
   }
 });

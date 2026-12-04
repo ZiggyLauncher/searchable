@@ -27,21 +27,99 @@ pub const UIHOST_CLASS: PCWSTR = w!("SearchableUiHost");
 pub const STATUS_CLASS: PCWSTR = w!("SearchableStatus");
 pub const GLANCE_CLASS: PCWSTR = w!("SearchableGlance");
 pub const DIM_CLASS: PCWSTR = w!("SearchableDim");
+/// A name shared by every Searchable process of one data folder.
+fn instance_name(base: &str) -> windows::core::HSTRING {
+    if crate::util::custom_data_dir() {
+        // One instance per data folder. The name must be the same in every process, so a
+        // fixed hash (FNV-1a) of the folder is used: std's hasher may differ between runs.
+        // Windows paths ignore case.
+        let path = crate::util::data_dir().to_string_lossy().to_lowercase();
+        let h = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+        windows::core::HSTRING::from(format!("{base}-{h:016x}"))
+    } else {
+        windows::core::HSTRING::from(base)
+    }
+}
+
 fn msg_class() -> PCWSTR {
     static NAME: std::sync::OnceLock<windows::core::HSTRING> = std::sync::OnceLock::new();
-    let h = NAME.get_or_init(|| {
-        if crate::util::custom_data_dir() {
-            {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                crate::util::data_dir().hash(&mut h);
-                windows::core::HSTRING::from(format!("SearchableMsg-{:x}", h.finish()))
+    PCWSTR(NAME.get_or_init(|| instance_name("SearchableMsg")).as_ptr())
+}
+
+/// Set once the app has decided to exit: launches handed over after that are refused, so the
+/// new process waits for this one to finish and then starts by itself.
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_quitting() {
+    QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn post_quit(code: i32) {
+    mark_quitting();
+    unsafe { PostQuitMessage(code) };
+}
+
+pub enum Instance {
+    /// No other copy runs on this data folder: this process is the browser.
+    First,
+    /// The running copy took the arguments.
+    HandedOff,
+    /// Another copy runs but neither took the arguments nor exited in time.
+    Busy,
+}
+
+/// Makes this process the one browser for its data folder, or hands `payload` (the arguments)
+/// to the copy that already is. A named lock held for the whole life of the browser process
+/// closes the gaps a window search alone leaves: two copies starting at once, and a copy that
+/// is closing (it refuses the hand-over, and this one waits for it to exit).
+pub fn claim_instance(payload: &str) -> Instance {
+    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    let hand_off = || unsafe {
+        let Some(existing) = find_existing_instance() else { return false };
+        let cds = COPYDATASTRUCT { dwData: 1, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut _ };
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut result = 0usize;
+        let ok = SendMessageTimeoutW(
+            existing,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const _ as isize),
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            5000,
+            Some(&mut result),
+        );
+        ok.0 != 0 && result == 1
+    };
+    unsafe {
+        let Ok(lock) = CreateMutexW(None, false, &instance_name("SearchableInstance")) else {
+            // No lock available: the window search alone decides, as before.
+            return if hand_off() { Instance::HandedOff } else { Instance::First };
+        };
+        let owned = |r: windows::Win32::Foundation::WAIT_EVENT| r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if owned(WaitForSingleObject(lock, 0)) {
+                // A copy from before this lock existed may still be running.
+                if hand_off() {
+                    let _ = ReleaseMutex(lock);
+                    return Instance::HandedOff;
+                }
+                // The lock is kept (the handle stays open) until the process exits.
+                return Instance::First;
             }
-        } else {
-            windows::core::HSTRING::from("SearchableMsg")
+            if hand_off() {
+                return Instance::HandedOff;
+            }
+            // The other copy is still starting (no window yet) or is closing: wait for it.
+            if std::time::Instant::now() >= deadline {
+                return Instance::Busy;
+            }
+            if owned(WaitForSingleObject(lock, 250)) {
+                return Instance::First;
+            }
         }
-    });
-    PCWSTR(h.as_ptr())
+    }
 }
 
 pub const TIMER_TICK: usize = 1;
@@ -51,8 +129,25 @@ pub const TIMER_PRERENDER: usize = 4;
 pub const TIMER_ANIM: usize = 5;
 pub const TIMER_POPUP: usize = 6;
 pub const TIMER_DL: usize = 7;
+pub const TIMER_CLOSE: usize = 8;
+pub const TIMER_EXT_POPUP: usize = 9;
+pub const TIMER_TAB_DRAG: usize = 10;
+
+/// A window's class name (for the log).
+pub fn class_of(h: HWND) -> String {
+    if h.is_invalid() {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
 
 thread_local! {
+    /// Edges of each screen (by monitor handle) with an auto-hiding taskbar: bit 0 left, 1 top,
+    /// 2 right, 3 bottom. Asked once per screen; forgotten when the taskbar or screens change.
+    static AUTOHIDE: std::cell::RefCell<std::collections::HashMap<isize, u32>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static IN_APPBAR: Cell<bool> = const { Cell::new(false) };
     static BG: Cell<u32> = const { Cell::new(0x000d0d0d) };
     static SURFACE: Cell<u32> = const { Cell::new(0x00181818) };
     static STATUS_TEXT: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -176,7 +271,84 @@ pub fn create_msg_window() -> HWND {
 /// Creates the main browser window (hidden until shown by the caller).
 /// Creates a browser window. `rect` is a saved position (`workspace`: from the last session,
 /// restored like Windows does, moved onto a screen if that monitor is gone) or a screen position.
-pub fn create_main(rect: Option<(i32, i32, i32, i32)>, private: bool, workspace: bool) -> HWND {
+/// Work area and full area of the monitor a window is on (or the main monitor).
+pub fn monitor_of(hwnd: Option<HWND>) -> (RECT, RECT) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    unsafe {
+        if let Some(h) = hwnd.filter(|h| IsWindow(Some(*h)).as_bool()) {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                return (mi.rcWork, mi.rcMonitor);
+            }
+        }
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let full = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+        (work, full)
+    }
+}
+
+/// The edges of a window's screen that have an auto-hiding taskbar (see AUTOHIDE).
+fn autohide_edges(hwnd: HWND) -> u32 {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::UI::Shell::{
+        ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
+    };
+    unsafe {
+        let key = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
+        if let Some(e) = AUTOHIDE.with(|m| m.borrow().get(&key).copied()) {
+            return e;
+        }
+        // Asking the taskbar can bring a nested frame calculation here: that one goes without.
+        if IN_APPBAR.with(|c| c.replace(true)) {
+            return 0;
+        }
+        let (_, full) = monitor_of(Some(hwnd));
+        let size = std::mem::size_of::<APPBARDATA>() as u32;
+        let mut edges = 0;
+        let mut abd = APPBARDATA { cbSize: size, ..Default::default() };
+        if SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 & ABS_AUTOHIDE != 0 {
+            for (bit, edge) in [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM].into_iter().enumerate() {
+                let mut abd = APPBARDATA { cbSize: size, uEdge: edge, rc: full, ..Default::default() };
+                if SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut abd) != 0 {
+                    edges |= 1 << bit;
+                }
+            }
+        }
+        IN_APPBAR.with(|c| c.set(false));
+        AUTOHIDE.with(|m| m.borrow_mut().insert(key, edges));
+        edges
+    }
+}
+
+/// Where a new window goes (screen coordinates): a step down and right of the window it was
+/// opened from, on that window's screen, like other browsers; centered on that screen when
+/// that window is maximized or minimized (or on the main screen without one).
+fn new_window_rect(near: Option<HWND>) -> (i32, i32, i32, i32) {
+    unsafe {
+        let near = near.filter(|h| IsWindow(Some(*h)).as_bool());
+        let (work, _) = monitor_of(near);
+        let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+        let (dw, dh) = ((ww as f64 * 0.78) as i32, (wh as f64 * 0.84) as i32);
+        let centered = (work.left + (ww - dw) / 2, work.top + (wh - dh) / 2, dw, dh);
+        let Some(src) = near else { return centered };
+        let mut r = RECT::default();
+        if IsZoomed(src).as_bool() || IsIconic(src).as_bool() || GetWindowRect(src, &mut r).is_err() {
+            return centered;
+        }
+        let step = (32.0 * dpi_scale(src)) as i32;
+        let (w, h) = ((r.right - r.left).clamp(200, ww.max(200)), (r.bottom - r.top).clamp(200, wh.max(200)));
+        let (mut x, mut y) = (r.left + step, r.top + step);
+        if x + w > work.right || y + h > work.bottom {
+            // Past the edge of the screen: start again from its top left corner.
+            x = work.left + step;
+            y = work.top + step;
+        }
+        (x.min(work.right - w).max(work.left), y.min(work.bottom - h).max(work.top), w, h)
+    }
+}
+
+pub fn create_main(rect: Option<(i32, i32, i32, i32)>, private: bool, workspace: bool, near: Option<HWND>) -> HWND {
     unsafe {
         let valid = |r: &Option<(i32, i32, i32, i32)>| matches!(r, Some((_, _, w, h)) if *w > 200 && *h > 200);
         let on_screen = |x: i32, y: i32, w: i32, h: i32| {
@@ -185,13 +357,7 @@ pub fn create_main(rect: Option<(i32, i32, i32, i32)>, private: bool, workspace:
         };
         let (x, y, w, h) = match rect {
             Some((x, y, w, h)) if valid(&rect) && !workspace && on_screen(x, y, w, h) => (x, y, w, h),
-            _ => {
-                let mut work = RECT::default();
-                let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-                let ww = ((work.right - work.left) as f64 * 0.78) as i32;
-                let wh = ((work.bottom - work.top) as f64 * 0.84) as i32;
-                (work.left + (work.right - work.left - ww) / 2, work.top + (work.bottom - work.top - wh) / 2, ww, wh)
-            }
+            _ => new_window_rect(near),
         };
         let title = if private { w!("Searchable (Private)") } else { w!("Searchable") };
         let hwnd = CreateWindowExW(
@@ -214,6 +380,9 @@ pub fn create_main(rect: Option<(i32, i32, i32, i32)>, private: bool, workspace:
             let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             wp.showCmd = SW_HIDE.0 as u32;
             wp.rcNormalPosition = RECT { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
+            let _ = SetWindowPlacement(hwnd, &wp);
+            // Moving onto a screen with another scale rescales the size on the way (and the
+            // error would grow at every start): the second call sets the exact size there.
             let _ = SetWindowPlacement(hwnd, &wp);
         }
         let pref = DWMWCP_ROUND;
@@ -326,7 +495,7 @@ fn status_font(scale: f64) -> windows::Win32::Graphics::Gdi::HFONT {
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             0,
-            w!("Segoe UI Variable Text"),
+            ui_face(),
         )
     }
 }
@@ -495,6 +664,44 @@ pub fn create_glance(owner: HWND, dark: bool) -> HWND {
     }
 }
 
+/// Light or dark header for an open Glance (the theme changed).
+pub fn set_glance_dark(hwnd: HWND, dark: bool) {
+    GLANCE_DARK.with(|d| d.set(dark));
+    apply_dwm_theme(hwnd, dark);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Whether the Windows 11 fonts are installed ("Segoe UI Variable", "Segoe Fluent Icons").
+/// Without them GDI quietly draws another font, which has no icon glyphs.
+fn win11_fonts() -> bool {
+    use windows::Win32::Graphics::Gdi::*;
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| unsafe {
+        let hdc = GetDC(None);
+        let f = CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe Fluent Icons"));
+        let old = SelectObject(hdc, f.into());
+        let mut buf = [0u16; 64];
+        let n = GetTextFaceW(hdc, Some(&mut buf)).clamp(0, 64) as usize;
+        SelectObject(hdc, old);
+        let _ = DeleteObject(f.into());
+        ReleaseDC(None, hdc);
+        let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+        String::from_utf16_lossy(&buf[..end]).eq_ignore_ascii_case("Segoe Fluent Icons")
+    })
+}
+
+/// Text font for native parts (Windows 10: Segoe UI).
+fn ui_face() -> PCWSTR {
+    if win11_fonts() { w!("Segoe UI Variable Text") } else { w!("Segoe UI") }
+}
+
+/// Icon font for native parts (Windows 10: Segoe MDL2 Assets, same code points).
+fn icon_face() -> PCWSTR {
+    if win11_fonts() { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") }
+}
+
 pub fn set_glance_title(hwnd: HWND, title: &str) {
     GLANCE_TITLE.with(|t| *t.borrow_mut() = title.encode_utf16().collect());
     unsafe {
@@ -540,7 +747,7 @@ unsafe extern "system" fn glance_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 SetBkMode(hdc, TRANSPARENT);
                 let head = (GLANCE_HEADER * s) as i32;
                 // Title
-                let font = CreateFontW(-((13.0 * s) as i32), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI Variable Text"));
+                let font = CreateFontW(-((13.0 * s) as i32), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, ui_face());
                 let old = SelectObject(hdc, font.into());
                 SetTextColor(hdc, COLORREF(fg));
                 let btns = glance_buttons(hwnd);
@@ -553,9 +760,9 @@ unsafe extern "system" fn glance_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 });
                 SelectObject(hdc, old);
                 let _ = DeleteObject(font.into());
-                // Buttons (Segoe Fluent Icons glyphs)
+                // Buttons (icon font glyphs)
                 let hov = GLANCE_HOVER.with(|v| v.get());
-                let ifont = CreateFontW(-((14.0 * s) as i32), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe Fluent Icons"));
+                let ifont = CreateFontW(-((14.0 * s) as i32), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, icon_face());
                 let old = SelectObject(hdc, ifont.into());
                 let glyphs: [u16; 3] = [0xE8BB, 0xE8A7, 0xE71B];
                 for (i, b) in btns.iter().enumerate() {
@@ -605,6 +812,16 @@ unsafe extern "system" fn glance_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 return LRESULT(0);
             }
             WM_CLOSE => {
+                dispatch(Ev::Glance(0));
+                return LRESULT(0);
+            }
+            WM_SETFOCUS => {
+                // Clicking the header activates the Glance window itself: the keyboard goes on
+                // to its page (Esc, scrolling keys).
+                dispatch(Ev::Glance(11));
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 as usize => {
                 dispatch(Ev::Glance(0));
                 return LRESULT(0);
             }
@@ -763,6 +980,15 @@ pub fn dpi_scale(hwnd: HWND) -> f64 {
     if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 }
 }
 
+/// Width of the invisible resize border left of a (not maximized) window's client area.
+pub fn side_frame(hwnd: HWND) -> i32 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
 pub fn is_maximized(hwnd: HWND) -> bool {
     unsafe { IsZoomed(hwnd).as_bool() }
 }
@@ -816,8 +1042,29 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     let dpi = GetDpiForWindow(hwnd);
                     let frame = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
                     params.rgrc[0].top += frame;
+                    // With an auto-hiding taskbar the work area is the whole screen; a window
+                    // covering all of it counts as full screen and the taskbar would no longer
+                    // slide in. A sliver is left free on the taskbar's edge, as Chromium does.
+                    let edges = autohide_edges(hwnd);
+                    let rc = &mut params.rgrc[0];
+                    if edges & 1 != 0 {
+                        rc.left += 2;
+                    }
+                    if edges & 2 != 0 {
+                        rc.top += 2;
+                    }
+                    if edges & 4 != 0 {
+                        rc.right -= 2;
+                    }
+                    if edges & 8 != 0 {
+                        rc.bottom -= 2;
+                    }
                 }
                 r
+            }
+            WM_DISPLAYCHANGE => {
+                AUTOHIDE.with(|m| m.borrow_mut().clear());
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_NCHITTEST => {
                 let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -888,6 +1135,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                         dispatch(Ev::SystemTheme);
                     }
                 }
+                if wparam.0 == SPI_SETWORKAREA.0 as usize {
+                    // The taskbar moved or started/stopped hiding itself.
+                    AUTOHIDE.with(|m| m.borrow_mut().clear());
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CLOSE => {
@@ -918,7 +1172,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             WM_ACTIVATE => {
                 if loword(wparam.0) == WA_INACTIVE {
-                    dispatch(Ev::PopupDeactivated(hwnd));
+                    dispatch(Ev::PopupDeactivated(hwnd, HWND(lparam.0 as _)));
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -927,7 +1181,8 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 LRESULT(1)
             }
             WM_CLOSE => {
-                dispatch(Ev::PopupDeactivated(hwnd));
+                // "Deactivated in favour of itself": asked to close.
+                dispatch(Ev::PopupDeactivated(hwnd, hwnd));
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -947,6 +1202,12 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 LRESULT(0)
             }
             WM_COPYDATA => {
+                // Refused while closing (the sender waits for this process to exit, then starts
+                // by itself) and while an event is being handled (it could be the one that
+                // closes the last window; the sender tries again a moment later).
+                if QUITTING.load(std::sync::atomic::Ordering::SeqCst) || crate::app::is_busy() {
+                    return LRESULT(0);
+                }
                 let cds = &*(lparam.0 as *const COPYDATASTRUCT);
                 if !cds.lpData.is_null() && cds.cbData > 0 && cds.cbData < 64 * 1024 {
                     let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);

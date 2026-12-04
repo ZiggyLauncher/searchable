@@ -47,7 +47,9 @@ fn set(path: &str, name: Option<&str>, value: &str) -> bool {
 pub fn register_as_browser() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = exe.to_string_lossy().to_string();
-    let cmd = format!("\"{exe}\" \"%1\"");
+    // Everything after --single-argument is one address (a link with a quote in it can't add
+    // switches of its own), as Chrome does.
+    let cmd = format!("\"{exe}\" --single-argument %1");
     let icon = format!("\"{exe}\",0");
     let base = "Software\\Clients\\StartMenuInternet\\Searchable";
     let mut ok = true;

@@ -16,30 +16,61 @@ mod util;
 mod win;
 mod wv;
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, DispatchMessageW, GetMessageW, MSG, SendMessageW, TranslateMessage,
-    WM_COPYDATA,
+    DispatchMessageW, GetMessageW, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, TranslateMessage,
 };
+use windows::core::w;
+
+/// The command line as Searchable reads it:
+/// - after `--single-argument` (how Windows hands over links) everything is one address,
+///   whatever it contains;
+/// - a relative path to an existing file is made absolute (the running copy may have another
+///   working folder).
+fn read_args(raw: Vec<String>) -> Vec<String> {
+    if let Some(i) = raw.iter().position(|a| a == "--single-argument") {
+        let rest = raw[i + 1..].join(" ");
+        return if rest.trim().is_empty() { Vec::new() } else { vec![rest] };
+    }
+    raw.into_iter()
+        .map(|a| {
+            if a.starts_with('-') || a.contains("://") {
+                return a;
+            }
+            let p = std::path::Path::new(&a);
+            if p.is_relative() && p.exists() {
+                if let Ok(abs) = std::path::absolute(p) {
+                    return abs.to_string_lossy().into_owned();
+                }
+            }
+            a
+        })
+        .collect()
+}
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = read_args(std::env::args().skip(1).collect());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     win::register_classes();
 
     // Single instance: hand the arguments to the running browser and exit.
-    if let Some(existing) = win::find_existing_instance() {
-        let payload = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
-        let cds = COPYDATASTRUCT { dwData: 1, cbData: payload.len() as u32, lpData: payload.as_ptr() as *mut _ };
-        unsafe {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            SendMessageW(existing, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&cds as *const _ as isize)));
+    let payload = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
+    match win::claim_instance(&payload) {
+        win::Instance::First => {}
+        win::Instance::HandedOff => return,
+        win::Instance::Busy => {
+            unsafe {
+                MessageBoxW(
+                    None,
+                    w!("Searchable is busy and could not open this. Try again in a moment."),
+                    w!("Searchable"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            return;
         }
-        return;
     }
 
     let msg_hwnd = win::create_msg_window();

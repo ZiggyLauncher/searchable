@@ -15,10 +15,11 @@ use webview2_com::*;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow,
+    MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Interface, w};
@@ -32,6 +33,8 @@ use crate::{blocker, ext, import, store, sys, win, wv};
 const UI_BASE: f64 = 82.0;
 /// Height of the bookmarks bar row.
 const BAR_H: f64 = 30.0;
+/// Height of the tab row at the top of the toolbar (chrome.html #strip).
+const TAB_ROW_H: f64 = 40.0;
 /// Width of the bookmarks sidebar (CSS px).
 const SIDE_W: f64 = 48.0;
 const ZOOMS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
@@ -51,7 +54,7 @@ if(n)n=n.replace(/\s*\([^)]*\)\s*$/,'').trim();
 if(n&&n.length<=24)w.postMessage({site:n});}catch(_){}};
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',sn,{once:true});else sn();
 if(HTMLScriptElement.supports&&HTMLScriptElement.supports('speculationrules')){const add=()=>{try{const s=document.createElement('script');s.type='speculationrules';
-s.textContent=JSON.stringify({prefetch:[{source:'document',where:{and:[{href_matches:'/*'},{not:{selector_matches:'[href*="logout" i],[href*="logoff" i],[href*="signout" i],[href*="sign-out" i],[href*="log-out" i],[href*="delete" i],[href*="remove" i],[href*="unsubscribe" i],[rel~="nofollow"],[download]'}}]},eagerness:'moderate'}]});
+s.textContent=JSON.stringify({prefetch:[{source:'document',where:{and:[{href_matches:'/*'},{not:{selector_matches:'[href*="logout" i],[href*="logoff" i],[href*="signout" i],[href*="sign-out" i],[href*="log-out" i],[href*="delete" i],[href*="remove" i],[href*="unsubscribe" i],[rel~="nofollow"],[download]'}}]},eagerness:'conservative'}]});
 (document.head||document.documentElement).appendChild(s);}catch(_){}};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',add,{once:true});else add();}
 }catch(_){}})();"#;
 
@@ -97,6 +100,45 @@ addEventListener('mousedown',off,true);addEventListener('keydown',off,true);addE
 addEventListener('blur',leave);addEventListener('pagehide',leave);
 }catch(_){}})();"#;
 
+/// `m()`: an extension popup's size in CSS px, [width, height], measured as Chrome sizes popups:
+/// the narrowest width its content allows (min-content; popups that want more width say so in
+/// their CSS), and its height at that width - plus room for a scroll bar where it won't fit in
+/// 800 x 600. The page's own style is put back exactly as it was (the attribute is read before
+/// it is removed: the engine writes style changes into it lazily, and would otherwise leave an
+/// empty one behind).
+macro_rules! ext_measure {
+    () => {
+        "const m=()=>{const d=document.documentElement;if(!d)return [360,480];const st=d.getAttribute('style');let set=false;\
+try{const cs=getComputedStyle(d);let fixed=false;\
+try{const v=d.computedStyleMap().get('width');fixed=v instanceof CSSUnitValue&&v.unit==='px';}catch(_){}\
+if(!fixed){d.style.setProperty('width','min-content','important');set=true;}\
+const b=d.getBoundingClientRect(),n=k=>parseFloat(cs[k])||0;\
+const w=b.width+n('marginLeft')+n('marginRight'),h=b.height+n('marginTop')+n('marginBottom');\
+let x=Math.ceil(w),y=Math.ceil(h<innerHeight?h:Math.max(h,d.scrollHeight));\
+const vv=window.visualViewport,sv=vv?Math.max(0,Math.round(innerWidth-vv.width)):0,sh=vv?Math.max(0,Math.round(innerHeight-vv.height)):0;\
+if(x>800)y+=sh;else if(y>600)x+=sv;return [x,y];}\
+finally{if(set){d.getAttribute('style');if(st===null)d.removeAttribute('style');else d.setAttribute('style',st);}}};"
+    };
+}
+const EXT_POPUP_MEASURE: &str = ext_measure!();
+
+/// In an extension popup: reports its size again whenever its content changes after loading
+/// (popups that fill in, grow or shrink), so the window follows; and when one of its own
+/// alert/confirm/prompt boxes is open.
+const EXT_POPUP_SIZE_JS: &str = concat!(
+    "(()=>{try{if(window.top!==window||location.protocol!=='chrome-extension:')return;const w=window.chrome&&chrome.webview;\
+if(!w||!window.ResizeObserver)return;",
+    ext_measure!(),
+    "for(const k of ['alert','confirm','prompt']){const o=window[k];if(typeof o!=='function')continue;\
+window[k]=function(){w.postMessage({sbDialog:true});try{return o.apply(this,arguments);}finally{w.postMessage({sbDialog:false});}};}\
+let q=0,last='',mo=null;const go=()=>{if(q)return;q=requestAnimationFrame(()=>{q=0;const r=m();if(mo)mo.takeRecords();\
+const k=r.join();if(k!==last){last=k;w.postMessage({sbSize:r});}});};\
+const start=()=>{const ro=new ResizeObserver(go);ro.observe(document.documentElement);if(document.body)ro.observe(document.body);\
+mo=new MutationObserver(go);mo.observe(document,{childList:true,subtree:true,characterData:true,attributes:true});\
+addEventListener('load',go,true);go();};\
+if(document.readyState==='complete')start();else addEventListener('load',start,{once:true});}catch(_){}})();"
+);
+
 // ---------------------------------------------------------------------------------------------
 // Event queue
 // ---------------------------------------------------------------------------------------------
@@ -108,7 +150,8 @@ pub enum Ev {
     Activated(HWND, bool, HWND),
     FocusWin(HWND),
     CloseWindow(HWND),
-    PopupDeactivated(HWND),
+    /// A popup lost the keyboard to the window given (may be null).
+    PopupDeactivated(HWND, HWND),
     SystemTheme,
     Timer(usize),
     Bg,
@@ -118,14 +161,23 @@ pub enum Ev {
     PopupCreated(u64, Option<ICoreWebView2Controller>),
     ExtPopupCreated(u64, Option<ICoreWebView2Controller>, String),
     ExtPopupSize(u64, String),
+    /// An extension popup's own alert/confirm/prompt box opened (true) or closed.
+    ExtPopupDialog(u64, bool),
     ExtPopupClose(u64),
+    /// A link or window.open from an extension popup: opened as a tab of its window.
+    ExtPopupOpen(u64, String),
+    /// A hidden page opening an account's data is ready (see App::wake_profile).
+    ProfileWoken(String, Option<ICoreWebView2Controller>),
+    /// Data waiting to be cleared for an account has been cleared.
+    ProfileCleared(String),
     /// (window, tab, creation number, controller)
     TabCreated(u64, u64, u32, Option<ICoreWebView2Controller>),
     UiMsg(u64, String),
     PopupMsg(u64, String),
     TabMsg(u64, u64, String, String),
     NavStarting(u64, u64, String),
-    NavCompleted(u64, u64, bool),
+    /// Window, tab, success, whether Searchable's error page is shown for it.
+    NavCompleted(u64, u64, bool, bool),
     TabChanged(u64, u64),
     Fullscreen(u64, u64),
     NewWindow(u64, u64, ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral, String),
@@ -142,11 +194,14 @@ pub enum Ev {
     AcctHelper(String, Option<ICoreWebView2Controller>),
     AcctInfo(String, String),
     Suspended(u64, u64, bool),
-    DownloadStarted(u64, u64, ICoreWebView2DownloadOperation),
+    /// Window, tab, the download, whether the page is private.
+    DownloadStarted(u64, u64, ICoreWebView2DownloadOperation, bool),
     /// The engine tried to show its own downloads screen (closed already) in this window/tab.
     EngineDownloads(u64, u64),
     /// The real Chromium version under the engine ("" if it couldn't be read).
     ChromiumVersion(String),
+    /// A new document started loading in this tab (not a download, mailto: or a stopped load).
+    PageReplaced(u64),
     /// A page's icon picture: window, tab, host, icon address, data URL ("" if none), keep it.
     IconData(u64, u64, String, String, String, bool),
     DownloadChanged(u64, bool),
@@ -162,6 +217,7 @@ pub enum Ev {
     Permission(u64, ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Deferral),
     BasicAuth(u64, ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Deferral),
     ExternalUri(u64, ICoreWebView2LaunchingExternalUriSchemeEventArgs, ICoreWebView2Deferral),
+    /// The tab to save, the print options, the file chosen (None: cancelled).
     PrintPdf(u64, Value, Option<PathBuf>),
     PrintDone(String),
 }
@@ -173,8 +229,9 @@ enum Pending {
     Permission(u64, ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Deferral),
     Auth(u64, ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Deferral),
     External(u64, ICoreWebView2LaunchingExternalUriSchemeEventArgs, ICoreWebView2Deferral),
-    /// Closing Searchable (a window, or everything) while downloads are running.
-    Quit { win: u64, all: bool, count: usize },
+    /// Closing something that would lose work: a tab with typed text (`tab`), or a window /
+    /// everything (`tab` 0, `all`) with downloads running (`count`) or typed text (`typed` pages).
+    Quit { win: u64, all: bool, count: usize, typed: usize, tab: u64 },
     /// A page stopped responding: wait or reload.
     Unresponsive(u64),
 }
@@ -255,6 +312,46 @@ struct Glance {
     private: bool,
 }
 
+/// A tab being dragged with the mouse. Within the strip it started in, that toolbar moves it
+/// (and reports where it was dropped). Once it leaves that strip, Searchable follows the mouse:
+/// the tab gets a window of its own that moves with the mouse (the window itself moves when it
+/// was its only tab), and held over a tab strip it joins that strip, until the button goes up.
+/// Esc puts everything back.
+struct TabDrag {
+    tab: u64,
+    /// The window it started in, its place there, and that window's place on the screen.
+    src: u64,
+    src_index: usize,
+    src_place: WINDOWPLACEMENT,
+    private: bool,
+    /// Out of the strip it started in (else that toolbar moves it).
+    out: bool,
+    /// The window holding the tab now, and whether that window follows the mouse (else the
+    /// tab is held over its strip).
+    host: u64,
+    follows: bool,
+    /// The window it started in moves with the mouse (the tab was its only one).
+    whole: bool,
+    /// Where the mouse holds the tab (from its top-left corner), and where a window shows its
+    /// first tab - the place of the tab in a window following the mouse (toolbar CSS px).
+    grab: (f64, f64),
+    tab0: (f64, f64),
+    /// The mouse position last handled.
+    last: POINT,
+    /// The window whose strip the tab is held over, and its tab that was active before (active
+    /// again when the tab moves on).
+    was_active: Option<(u64, u64)>,
+    /// Dragged with a finger or pen: the end comes from the toolbar (the mouse button's state
+    /// says nothing then).
+    touch: bool,
+}
+
+thread_local! {
+    /// Tests (debug builds): the mouse (x, y, main button down) and Esc key a tab drag reads instead of the
+    /// real ones (see --fakemouse).
+    static FAKE_MOUSE: Cell<Option<(i32, i32, bool, bool)>> = const { Cell::new(None) };
+}
+
 /// A right-click menu waiting for the user's choice (the page waits on the deferral).
 struct CtxPending {
     args: ICoreWebView2ContextMenuRequestedEventArgs,
@@ -270,8 +367,11 @@ thread_local! {
     static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = RefCell::new(Vec::new());
     static DARK: Cell<bool> = const { Cell::new(true) };
     static FS_WINS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
-    /// Hosts whose invalid certificate the user chose to accept (this session only).
-    static CERT_ALLOW: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Invalid certificates the user chose to accept, this session only: (private window, host,
+    /// fingerprint of that very certificate) - another certificate for the host is not trusted.
+    static CERT_ALLOW: RefCell<HashSet<(bool, String, [u8; 32])>> = RefCell::new(HashSet::new());
+    /// The invalid certificate last shown for (private, host): what "Continue" accepts (SHA-256).
+    static CERT_SEEN: RefCell<HashMap<(bool, String), [u8; 32]>> = RefCell::new(HashMap::new());
     /// Pages whose Esc key is Searchable's: the front page of a window with an open menu or in
     /// F11 full screen, and the Glance.
     static ESC_TABS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
@@ -287,6 +387,12 @@ pub fn uninstall() -> Option<App> {
 
 pub fn is_dark() -> bool {
     DARK.with(|d| d.get())
+}
+
+/// Whether an event is being handled right now (or the app isn't set up): work handed over
+/// from another process is refused then, and that process tries again a moment later.
+pub fn is_busy() -> bool {
+    APP.with(|a| a.try_borrow().map(|g| g.is_none()).unwrap_or(true))
 }
 
 /// Queues an event and processes the queue if the app isn't already busy.
@@ -353,6 +459,11 @@ pub enum Cmd {
     Back,
     Forward,
     Find,
+    /// F3 / Shift+F3: the next or previous match (opens the find bar if it isn't open).
+    FindNext,
+    FindPrev,
+    /// Alt+F4 pressed in one of the window's boxes or menus.
+    CloseWindow,
     Print,
     ZoomIn,
     ZoomOut,
@@ -363,6 +474,9 @@ pub enum Cmd {
     NextPending,
     /// Show or hide the bookmarks (Ctrl+Shift+B).
     ToggleBookmarks,
+    /// Move the tab in front one place along the strip (Ctrl+Shift+PgUp / PgDn).
+    MoveTabLeft,
+    MoveTabRight,
 }
 
 fn accel_cmd(win: u64, vk: u32, ctrl: bool, shift: bool, alt: bool, from_ui: bool) -> Option<Cmd> {
@@ -385,10 +499,10 @@ fn accel_cmd(win: u64, vk: u32, ctrl: bool, shift: bool, alt: bool, from_ui: boo
             return Some(if shift { PrevTab } else { NextTab });
         }
         if vk == 0x22 {
-            return Some(NextTab);
+            return Some(if shift { MoveTabRight } else { NextTab });
         }
         if vk == 0x21 {
-            return Some(PrevTab);
+            return Some(if shift { MoveTabLeft } else { PrevTab });
         }
         if (0x31..=0x38).contains(&vk) && !shift {
             return Some(TabIndex((vk - 0x31) as usize));
@@ -450,6 +564,7 @@ fn accel_cmd(win: u64, vk: u32, ctrl: bool, shift: bool, alt: bool, from_ui: boo
     }
     if !ctrl && !alt {
         match vk {
+            0x72 => return Some(if shift { FindPrev } else { FindNext }), // F3
             0x75 => return Some(FocusAddress), // F6
             0x7A => return Some(Fullscreen),   // F11
             0x74 if from_ui => return Some(Reload),
@@ -487,7 +602,7 @@ fn accel_handler(id: u64, from_ui: bool) -> ICoreWebView2AcceleratorKeyPressedEv
                 let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                 let _ = args.PhysicalKeyStatus(&mut status);
                 let repeat = status.WasKeyDown.as_bool();
-                let repeatable = matches!(cmd, Cmd::NextTab | Cmd::PrevTab | Cmd::ZoomIn | Cmd::ZoomOut);
+                let repeatable = matches!(cmd, Cmd::NextTab | Cmd::PrevTab | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::FindNext | Cmd::FindPrev);
                 if !repeat || repeatable {
                     dispatch(if from_ui { Ev::Command(id, cmd) } else { Ev::TabCommand(id, cmd) });
                 }
@@ -528,11 +643,21 @@ pub struct Tab {
     audible: bool,
     muted: bool,
     suspended: bool,
+    /// The last load failed and the error page is shown (kept out of history).
+    load_failed: bool,
+    /// The engine refused to put the page to sleep last time (a call, a screen share, media
+    /// capture...): such a page is never unloaded either.
+    sleep_refused: bool,
     crashed: bool,
     last_active: Instant,
     pending_url: Option<String>,
     new_window: Option<(ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2Deferral)>,
     top_url: Rc<RefCell<String>>,
+    /// The address whose certificate warning the tab is showing right now ("" for none): only
+    /// then can that warning's "Continue" accept the certificate.
+    cert_page: Rc<RefCell<String>>,
+    /// The tab was sent to about:blank (shown as such, see refresh_tab).
+    blank_nav: bool,
     blocked: Rc<Cell<u32>>,
     bg_hint: Option<Instant>,
     opener: Option<u64>,
@@ -570,7 +695,6 @@ enum PopupKind {
     Accounts,
     BookmarkBox,
     AccountEdit,
-    Ghost,
     /// Tooltip for a toolbar control.
     Tip,
     Downloads,
@@ -604,11 +728,19 @@ struct Popup {
     ui_seq: u64,
     /// A page's question shown without taking keyboard focus (the user may be typing).
     passive: bool,
+    /// A box shown while its window was behind other windows: it takes the focus when the
+    /// window comes to the front.
+    wants_focus: bool,
 }
 
 struct ExtPopup {
     hwnd: HWND,
     view: Option<Wv>,
+    /// The size its page asked for (CSS px).
+    size: Option<(f64, f64)>,
+    /// One of its own alert/confirm/prompt boxes is open: drawn inside the popup, so the popup
+    /// is made big enough to show it whole meanwhile.
+    dialog: bool,
 }
 
 struct Fs {
@@ -643,7 +775,10 @@ pub struct Win {
     find_tab: u64,
     tabs: Vec<Tab>,
     active: u64,
-    closed: Vec<(String, String)>,
+    /// Recently closed tabs: address, place in the strip, account.
+    closed: Vec<(String, usize, String)>,
+    /// The window's title as last set.
+    title: String,
     fs: Option<Fs>,
     suggestions: Vec<String>,
     suggest_text: String,
@@ -699,6 +834,14 @@ pub struct App {
     ext_installing: bool,
     ext_queue: VecDeque<(String, &'static str)>,
     ext_queue_total: usize,
+    /// The store extension being downloaded or added now (no longer in `ext_queue`).
+    ext_current: Option<String>,
+    /// See store::load_pending_clear.
+    pending_clear: HashMap<String, i32>,
+    /// Hidden pages that open an account's data so it can be cleared (None while being made).
+    profile_wakers: HashMap<String, Option<Wv>>,
+    /// The tab being dragged with the mouse, see TabDrag.
+    tab_drag: Option<TabDrag>,
     downloads: Vec<store::Download>,
     dl_ops: HashMap<u64, ICoreWebView2DownloadOperation>,
     dl_started: HashMap<u64, (Instant, i64)>,
@@ -710,6 +853,12 @@ pub struct App {
     dl_tabs: HashMap<u64, u64>,
     /// The user agreed to close Searchable although downloads were running.
     quit_ok: bool,
+    /// Tabs and windows whose closing the user already confirmed (asked once).
+    close_ok: HashSet<u64>,
+    /// Tabs asked to close (their page may still ask "leave site?"), since when.
+    closing: HashMap<u64, Instant>,
+    /// When the last "pop-up blocked" notice was shown (not repeated for a page that keeps trying).
+    popup_toast: Option<Instant>,
     /// Downloads the engine holds for a decision (complete, but "can harm your computer").
     dl_held: HashSet<u64>,
     /// Since when a download has looked held (it counts as held after 5 seconds).
@@ -755,11 +904,15 @@ fn new_tab_state(id: u64, url: &str, title: &str) -> Tab {
         audible: false,
         muted: false,
         suspended: false,
+        load_failed: false,
+        sleep_refused: false,
         crashed: false,
         last_active: Instant::now(),
         pending_url: Some(url.to_string()),
         new_window: None,
         top_url: Rc::new(RefCell::new(String::new())),
+        cert_page: Rc::new(RefCell::new(String::new())),
+        blank_nav: false,
         blocked: Rc::new(Cell::new(0)),
         bg_hint: None,
         opener: None,
@@ -840,6 +993,10 @@ impl App {
             ext_installing: false,
             ext_queue: VecDeque::new(),
             ext_queue_total: 0,
+            ext_current: None,
+            pending_clear: store::load_pending_clear(),
+            profile_wakers: HashMap::new(),
+            tab_drag: None,
             downloads: store::load_downloads()
                 .into_iter()
                 .map(|mut d| {
@@ -868,6 +1025,9 @@ impl App {
             dl_hosts: Vec::new(),
             dl_tabs: HashMap::new(),
             quit_ok: false,
+            close_ok: HashSet::new(),
+            closing: HashMap::new(),
+            popup_toast: None,
             dl_held: HashSet::new(),
             dl_held_since: HashMap::new(),
             dl_keep: Vec::new(),
@@ -945,6 +1105,13 @@ impl App {
             Ev::Start(args) => self.start(args),
             Ev::Layout(h) => {
                 if let Some(wi) = self.wi_hwnd(h) {
+                    self.hide_status(wi);
+                    if unsafe { IsIconic(h).as_bool() } {
+                        // Minimized: the page is hidden; boxes stay as they are (Windows hides
+                        // them with the window) and come back with it.
+                        self.layout(wi);
+                        return;
+                    }
                     self.layout(wi);
                     self.place_glance(wi);
                     let kind = self.windows[wi].popup.kind;
@@ -962,12 +1129,21 @@ impl App {
             }
             Ev::Moved(h) => {
                 if let Some(wi) = self.wi_hwnd(h) {
+                    self.hide_status(wi);
+                    // Minimizing "moves" the window off-screen: nothing to follow it there.
+                    if unsafe { IsIconic(h).as_bool() } {
+                        return;
+                    }
                     self.place_glance(wi);
-                    if matches!(self.windows[wi].popup.kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) && self.windows[wi].popup.visible {
-                        let kind = self.windows[wi].popup.kind;
-                        let (sw, sh) = self.windows[wi].popup.size;
-                        self.windows[wi].popup.anchor = self.box_anchor(wi, if kind == PopupKind::Find { kind } else { PopupKind::Box }, sw);
-                        self.place_popup(wi, sw, sh);
+                    // Boxes follow the window (also one about to appear: hiding it would answer
+                    // its question "no"); menus close.
+                    let kind = self.windows[wi].popup.kind;
+                    if matches!(kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) {
+                        if self.windows[wi].popup.visible {
+                            let (sw, sh) = self.windows[wi].popup.size;
+                            self.windows[wi].popup.anchor = self.box_anchor(wi, if kind == PopupKind::Find { kind } else { PopupKind::Box }, sw);
+                            self.place_popup(wi, sw, sh);
+                        }
                     } else {
                         self.hide_popup(wi);
                     }
@@ -994,6 +1170,21 @@ impl App {
                     if !active && !ours && !matches!(w.popup.kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) {
                         self.hide_popup(wi);
                     }
+                    // A box that appeared while the window was behind gets the focus now.
+                    if active && self.windows[wi].popup.wants_focus {
+                        self.windows[wi].popup.wants_focus = false;
+                        let p = &self.windows[wi].popup;
+                        if p.visible && p.kind == PopupKind::Box {
+                            let (ph, view) = (p.hwnd, p.view.clone());
+                            self.windows[wi].popup.active = true;
+                            unsafe {
+                                let _ = SetForegroundWindow(ph);
+                                if let Some(v) = view {
+                                    let _ = v.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                                }
+                            }
+                        }
+                    }
                     // Keep the most recently used window last so new tabs go there.
                     if active && wi != self.windows.len() - 1 {
                         let w = self.windows.remove(wi);
@@ -1002,7 +1193,10 @@ impl App {
                 }
             }
             Ev::FocusWin(h) => {
-                if let Some(wi) = self.wi_hwnd(h) {
+                // Handled after the fact: if another window has come to the front meanwhile,
+                // focusing this one's page would pull it back in front - and the two windows would
+                // then keep taking the focus from each other.
+                if let Some(wi) = self.wi_hwnd(h).filter(|&wi| self.is_foreground(wi)) {
                     self.restore_focus(wi);
                 }
             }
@@ -1011,13 +1205,27 @@ impl App {
                     self.close_window(wi);
                 }
             }
-            Ev::PopupDeactivated(h) => {
+            Ev::PopupDeactivated(h, other) => {
                 if let Some(wi) = self.windows.iter().position(|w| w.ext_popup.as_ref().map(|p| p.hwnd == h).unwrap_or(false)) {
-                    self.close_ext_popup(wi);
+                    if other == h {
+                        // Asked to close (Alt+F4).
+                        self.close_ext_popup(wi);
+                    } else if !owned_by(other, h) {
+                        log(&format!("extension popup lost the keyboard to {:?} ({})", other.0, win::class_of(other)));
+                        // Decided a moment later, once the window taking the keyboard is known:
+                        // a file picker or dialog the popup opened itself keeps it open
+                        // (closing it would lose what it was doing).
+                        unsafe {
+                            SetTimer(Some(self.msg_hwnd), win::TIMER_EXT_POPUP, 120, None);
+                        }
+                    }
                 } else if let Some(wi) = self.windows.iter().position(|w| w.popup.hwnd == h) {
-                    // The find bar and page dialogs stay open when the user clicks elsewhere.
+                    // The find bar and page dialogs stay open when the user clicks elsewhere
+                    // (and no longer have the focus: moving the window won't take it back).
                     if !matches!(self.windows[wi].popup.kind, PopupKind::Find | PopupKind::Box) {
                         self.hide_popup(wi);
+                    } else {
+                        self.windows[wi].popup.active = false;
                     }
                 }
             }
@@ -1031,6 +1239,22 @@ impl App {
                     self.tick();
                 } else if id == win::TIMER_DL {
                     self.poll_downloads();
+                } else if id == win::TIMER_CLOSE {
+                    self.close_tick();
+                } else if id == win::TIMER_TAB_DRAG {
+                    self.tab_drag_tick();
+                } else if id == win::TIMER_EXT_POPUP {
+                    unsafe {
+                        let _ = KillTimer(Some(self.msg_hwnd), win::TIMER_EXT_POPUP);
+                    }
+                    let fg = unsafe { GetForegroundWindow() };
+                    for wi in 0..self.windows.len() {
+                        let Some(h) = self.windows[wi].ext_popup.as_ref().map(|p| p.hwnd) else { continue };
+                        if fg != h && !owned_by(fg, h) {
+                            log(&format!("extension popup closed: {:?} ({}) took the keyboard", fg.0, win::class_of(fg)));
+                            self.close_ext_popup(wi);
+                        }
+                    }
                 } else if id == win::TIMER_POPUP {
                     self.check_outside_click();
                 } else if id == win::TIMER_ANIM {
@@ -1041,7 +1265,12 @@ impl App {
                     }
                     if let Some((win, url)) = self.prerender_pending.take() {
                         if let Some(wi) = self.wi(win) {
-                            let still = self.windows[wi].suggest_items.first().and_then(|i| i["url"].as_str()) == Some(url.as_str());
+                            // Still typing, in a new tab, with that address as the top suggestion.
+                            let w = &self.windows[wi];
+                            let on_newtab = self.active_ti(wi).map(|ti| w.tabs[ti].url == NEWTAB_URL).unwrap_or(false);
+                            let still = on_newtab
+                                && w.popup.kind == PopupKind::Suggest
+                                && w.suggest_items.first().and_then(|i| i["url"].as_str()) == Some(url.as_str());
                             if still {
                                 self.start_prerender(wi, url);
                             }
@@ -1081,9 +1310,25 @@ impl App {
             Ev::PopupCreated(win, ctrl) => self.on_popup_created(win, ctrl),
             Ev::ExtPopupCreated(win, ctrl, url) => self.on_ext_popup_created(win, ctrl, url),
             Ev::ExtPopupSize(win, s) => self.on_ext_popup_size(win, s),
+            Ev::ExtPopupDialog(win, open) => {
+                if let Some(wi) = self.wi(win) {
+                    if let Some(p) = &mut self.windows[wi].ext_popup {
+                        p.dialog = open;
+                    }
+                    self.place_ext_popup(wi);
+                }
+            }
             Ev::ExtPopupClose(win) => {
                 if let Some(wi) = self.wi(win) {
                     self.close_ext_popup(wi);
+                }
+            }
+            Ev::ExtPopupOpen(win, uri) => {
+                let web = ["https://", "http://", "chrome-extension://"].iter().any(|s| uri.to_ascii_lowercase().starts_with(s));
+                if let (Some(wi), true) = (self.wi(win), web) {
+                    self.close_ext_popup(wi);
+                    let at = self.active_ti(wi).map(|i| i + 1);
+                    self.open_tab(wi, &uri, true, at);
                 }
             }
             Ev::TabCreated(win, tab, view_no, ctrl) => self.on_tab_created(win, tab, view_no, ctrl),
@@ -1102,12 +1347,26 @@ impl App {
                     self.on_tab_msg(wi, ti, v, source);
                 }
             }
+            Ev::PageReplaced(tab) => {
+                // A new document is loading in the tab: what the old page asked is moot, and the
+                // text typed into it is gone (a download, Stop or a 204 answer keep the page).
+                if let Some((wi, ti)) = self.find(0, tab) {
+                    self.windows[wi].tabs[ti].form_dirty = false;
+                    self.drop_page_permissions(wi, tab);
+                } else if let Some(wi) = self.glance.as_ref().filter(|g| g.tab.id == tab).and_then(|g| self.wi(g.win)) {
+                    if let Some(g) = self.glance.as_mut() {
+                        g.tab.form_dirty = false;
+                    }
+                    self.drop_page_permissions(wi, tab);
+                }
+            }
             Ev::NavStarting(win, tab, uri) => {
                 if let Some((wi, ti)) = self.find(win, tab) {
                     let internal = is_internal(&uri);
                     let t = &mut self.windows[wi].tabs[ti];
                     t.loading = true;
                     t.crashed = false;
+                    t.load_failed = false;
                     if uri != NEWTAB_URL {
                         t.newtab_fwd = None;
                     }
@@ -1128,8 +1387,14 @@ impl App {
                                 .unwrap_or_default();
                             t.stale_site = t.icon_site.clone();
                         }
-                        t.url = uri;
+                        // The address bar shows an address once its page has loaded (refresh_tab),
+                        // like other browsers: a page sending the tab to a slow or unreachable
+                        // address can't have that address shown over itself meanwhile.
+                        // (Searchable's own loads - typed, bookmarks - set it in `navigate`.)
                     }
+                    // Sent to a blank page (not Searchable's certificate warning): the bar shows it
+                    // blank, never the previous site's address over a page someone else wrote.
+                    t.blank_nav = uri == "about:blank" && t.cert_page.borrow().is_empty();
                     t.nav_start = Some(Instant::now());
                     if let Some(v) = &t.view {
                         if let Ok(c2) = v.ctrl.cast::<ICoreWebView2Controller2>() {
@@ -1145,32 +1410,39 @@ impl App {
                         }
                     }
                     self.mark(wi);
+                } else if let Some(p) = self.prerender_tab(tab) {
+                    // A preloaded page: still loading when it is swapped in shows as loading.
+                    p.loading = true;
+                    p.load_failed = false;
                 }
             }
-            Ev::NavCompleted(win, tab, ok) => {
+            Ev::NavCompleted(win, tab, ok, error) => {
                 if let Some((wi, ti)) = self.find(win, tab) {
                     self.windows[wi].tabs[ti].loading = false;
+                    self.windows[wi].tabs[ti].load_failed = error;
                     self.refresh_tab(wi, ti);
                     if let Some(start) = self.windows[wi].tabs[ti].nav_start.take() {
                         let t = &self.windows[wi].tabs[ti];
                         log(&format!("load {}ms ok={} blocked={} {}", start.elapsed().as_millis(), ok, t.blocked.get(), t.url));
                     }
                     if ok {
-                        // A new page replaced the one with typed text (a download, Stop or a
-                        // 204 answer leave the page - and its text - as it was).
-                        self.windows[wi].tabs[ti].form_dirty = false;
                         self.record_history(wi, ti);
                         let host = host_of(&self.windows[wi].tabs[ti].url);
-                        if host == "google.com" || host.ends_with(".google.com") || host == "accounts.youtube.com" {
+                        // Signing in or out happens on Google's accounts pages: the account list is
+                        // read again after those (not after every Google search or Docs page).
+                        if host == "accounts.google.com" || host == "accounts.youtube.com" {
                             let prof = self.windows[wi].tabs[ti].profile.clone();
                             self.check_account_of(wi, &prof, true);
                         }
                     }
                     self.session_dirty = true;
                     self.mark(wi);
+                } else if let Some(p) = self.prerender_tab(tab) {
+                    p.loading = false;
+                    p.load_failed = error;
                 }
             }
-            Ev::DownloadStarted(win, tab, op) => self.on_download_started(win, tab, op),
+            Ev::DownloadStarted(win, tab, op, private) => self.on_download_started(win, tab, op, private),
             Ev::IconData(win, tab, host, src, data, keep) => {
                 // A picture the engine couldn't give stays "asked" (not asked again this session).
                 if data.is_empty() {
@@ -1242,9 +1514,11 @@ impl App {
                 self.save_downloads();
                 self.save_all();
             }
-            Ev::PrintPdf(win, opts, path) => {
-                if let (Some(wi), Some(path)) = (self.wi(win), path) {
-                    self.print_now(wi, &opts, Some(path));
+            Ev::PrintPdf(tab, opts, path) => {
+                // The page chosen when Save was pressed (others may have come to the front while
+                // the file dialog was open); nothing if it has been closed since.
+                if let Some(path) = path {
+                    self.print_now(tab, &opts, Some(path));
                 }
             }
             Ev::PrintDone(msg) => self.toast(&msg),
@@ -1285,7 +1559,9 @@ impl App {
             }
             Ev::NewWindow(win, tab, args, deferral, uri) => self.on_new_window(win, tab, args, deferral, uri),
             Ev::CloseRequested(tab) => {
+                // The page closes itself (window.close()): nothing to ask.
                 if let Some((wi, _)) = self.find(0, tab) {
+                    self.close_ok.insert(tab);
                     self.close_tab(wi, tab);
                 }
             }
@@ -1320,8 +1596,8 @@ impl App {
                             }
                         }
                     }
-                    Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find | Cmd::Print | Cmd::Fullscreen | Cmd::Bookmark | Cmd::FocusAddress | Cmd::NextPending
-                    | Cmd::ToggleBookmarks => {}
+                    Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find | Cmd::FindNext | Cmd::FindPrev | Cmd::Print | Cmd::Fullscreen | Cmd::Bookmark
+                    | Cmd::FocusAddress | Cmd::NextPending | Cmd::ToggleBookmarks | Cmd::CloseWindow => {}
                     other => {
                         let win = self.glance.as_ref().map(|g| g.win).unwrap_or(0);
                         self.close_glance();
@@ -1352,6 +1628,7 @@ impl App {
             Ev::ExtList(list) => self.on_ext_list(list),
             Ev::ExtAdded(r, path) => {
                 self.ext_installing = false;
+                self.ext_current = None;
                 match r {
                     Ok(id) => {
                         self.ext_registry.insert(id, path.to_string_lossy().to_string());
@@ -1371,7 +1648,14 @@ impl App {
                         }
                         self.refresh_extensions();
                     }
-                    Err(e) => self.toast(&format!("Could not add extension: {e}")),
+                    Err(e) => {
+                        self.toast(&format!("Could not add extension: {e}"));
+                        // A store download Searchable unpacked itself is removed again (never a
+                        // folder the user picked).
+                        if path.starts_with(ext::ext_root()) && !self.ext_registry.values().any(|p| std::path::Path::new(p) == path) {
+                            let _ = std::fs::remove_dir_all(&path);
+                        }
+                    }
                 }
                 self.next_ext();
             }
@@ -1382,6 +1666,12 @@ impl App {
                 self.refresh_extensions();
             }
             Ev::AcctHelper(profile, ctrl) => self.on_acct_helper(profile, ctrl),
+            Ev::ProfileWoken(id, ctrl) => self.on_profile_woken(id, ctrl),
+            Ev::ProfileCleared(id) => {
+                if let Some(Some(w)) = self.profile_wakers.remove(&id) {
+                    w.close();
+                }
+            }
             Ev::AcctInfo(profile, raw) => self.on_acct_info(profile, raw),
             Ev::ExtFolder(path) => {
                 if let Some(p) = path {
@@ -1396,6 +1686,7 @@ impl App {
                 if let Some((wi, ti)) = self.find(win, tab) {
                     if self.windows[wi].active != tab {
                         self.windows[wi].tabs[ti].suspended = ok;
+                        self.windows[wi].tabs[ti].sleep_refused = !ok;
                         self.mark(wi);
                     }
                 }
@@ -1415,6 +1706,12 @@ impl App {
                 if changed {
                     self.layout(wi);
                 }
+            }
+            // Every window's star (the same page may be open in several windows).
+            self.mark_all();
+            // An open Bookmarks page shows the change too (made in the sidebar, star, menus...).
+            if self.windows.iter().any(|w| w.tabs.iter().any(|t| t.url.starts_with("searchable://bookmarks"))) {
+                self.broadcast("searchable://bookmarks", &json!({"t": "bookmarks", "items": self.bookmarks_json()}));
             }
         }
         let ids: Vec<u64> = self.dirty.drain().collect();
@@ -1504,8 +1801,9 @@ impl App {
     fn fatal(&mut self, msg: &str) {
         let text = HSTRING::from(msg);
         defer(move || unsafe {
+            win::mark_quitting();
             MessageBoxW(None, &text, w!("Searchable"), MB_OK | MB_ICONERROR);
-            PostQuitMessage(1);
+            win::post_quit(1);
         });
     }
 
@@ -1575,6 +1873,12 @@ impl App {
                     t.creating = false;
                     t.view_no = t.view_no.wrapping_add(1);
                     t.pending_url = Some(t.url.clone());
+                    // Nothing runs in the tab any more: no spinner or speaker, and a pop-up's
+                    // request belonged to the old engine (the tab loads its address instead).
+                    t.loading = false;
+                    t.audible = false;
+                    t.suspended = false;
+                    t.new_window = None;
                 }
                 if let Some(v) = w.prerender.take().and_then(|t| t.view) {
                     v.close();
@@ -1606,7 +1910,24 @@ impl App {
             }
             self.dl_tabs.clear();
             self.dl_held.clear();
+            self.dl_held_since.clear();
             self.find_hooked.clear();
+            // Everything that belonged to the old engine: its profiles (extensions are managed
+            // through them), extension objects, account checks and icon reads in flight.
+            self.wv_profiles.clear();
+            self.exts.clear();
+            for (_, h) in self.acct_helpers.drain() {
+                h.close();
+            }
+            for (_, h) in self.profile_wakers.drain() {
+                if let Some(h) = h {
+                    h.close();
+                }
+            }
+            self.acct_checked.clear();
+            self.icon_asked.clear();
+            self.ext_installing = false;
+            self.ext_current = None;
             self.save_downloads();
             let _ = wv::create_environment(&data_dir().join("Profile"), |env| dispatch(Ev::EnvReady(env)));
             return;
@@ -1625,6 +1946,23 @@ impl App {
             return;
         }
         if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0 {
+            // A preloaded new tab page or preloaded address that crashed is dropped, not handed
+            // out blank later (the new tab page is made again).
+            for wi in 0..self.windows.len() {
+                if self.windows[wi].spare.as_ref().map(|t| t.id == tab).unwrap_or(false) {
+                    if let Some(v) = self.windows[wi].spare.take().and_then(|t| t.view) {
+                        v.close();
+                    }
+                    unsafe {
+                        SetTimer(Some(self.msg_hwnd), win::TIMER_SPARE, 1500, None);
+                    }
+                    return;
+                }
+                if self.windows[wi].prerender.as_ref().map(|t| t.id == tab).unwrap_or(false) {
+                    self.drop_prerender(wi);
+                    return;
+                }
+            }
             if let Some((wi, ti)) = self.find(win, tab) {
                 let active = self.windows[wi].active == tab;
                 let t = &mut self.windows[wi].tabs[ti];
@@ -1660,7 +1998,13 @@ impl App {
         let profile = if private { "private".to_string() } else if profile.is_empty() { "main".to_string() } else { profile.to_string() };
         let dark = is_dark();
         // Saved windows have workspace coordinates; a tab dragged out has screen coordinates.
-        let hwnd = win::create_main(rect, private, adopt.is_none());
+        // A new window without a place opens next to the window in front (or the newest one).
+        let near = unsafe {
+            let fg = GetForegroundWindow();
+            let fg = if fg.is_invalid() { fg } else { GetAncestor(fg, GA_ROOTOWNER) };
+            self.windows.iter().find(|w| w.hwnd == fg).or(self.windows.last()).map(|w| w.hwnd)
+        };
+        let hwnd = win::create_main(rect, private, adopt.is_none(), near);
         win::apply_dwm_theme(hwnd, dark);
         let popup_hwnd = win::create_popup(hwnd, false);
         win::apply_dwm_theme(popup_hwnd, dark);
@@ -1673,12 +2017,13 @@ impl App {
             ui: None,
             ui_ready: false,
             ui_creating: false,
-            popup: Popup { active: false, hwnd: popup_hwnd, view: None, ready: false, kind: PopupKind::None, visible: false, anchor: (0, 0), align_right: false, tip_side: 0, size: (0.0, 0.0), watched: false, ui_seq: 0, passive: false },
+            popup: Popup { active: false, hwnd: popup_hwnd, view: None, ready: false, kind: PopupKind::None, visible: false, anchor: (0, 0), align_right: false, tip_side: 0, size: (0.0, 0.0), watched: false, ui_seq: 0, passive: false, wants_focus: false },
             ext_popup: None,
             ext_anchor: (0, 0),
             tabs: Vec::new(),
             active: 0,
             closed: Vec::new(),
+            title: String::new(),
             fs: None,
             suggestions: Vec::new(),
             suggest_text: String::new(),
@@ -1786,6 +2131,7 @@ impl App {
         let w = self.windows.remove(wi);
         FS_WINS.with(|f| f.borrow_mut().remove(&w.id));
         for mut t in w.tabs {
+            self.find_hooked.remove(&t.id);
             if let Some((_, d)) = t.new_window.take() {
                 unsafe {
                     let _ = d.Complete();
@@ -1832,9 +2178,12 @@ impl App {
         }
         if self.windows.is_empty() {
             self.save_all();
-            unsafe { PostQuitMessage(0) };
+            win::post_quit(0);
         } else {
             self.session_dirty = true;
+            if w.private {
+                self.forget_private_downloads();
+            }
         }
     }
 
@@ -1898,7 +2247,24 @@ impl App {
                     if GetWindowPlacement(w.hwnd, &mut wp).is_ok() {
                         // In full screen, the window as it was before; minimized, how it comes back.
                         let p = w.fs.as_ref().map(|f| f.placement).unwrap_or(wp);
-                        let r = p.rcNormalPosition;
+                        let mut r = p.rcNormalPosition;
+                        // Snapped to a side or a corner: Windows keeps the size from before the
+                        // snap as the normal one; the window comes back where it is now.
+                        let mut cur = RECT::default();
+                        if w.fs.is_none()
+                            && p.showCmd == SW_SHOWNORMAL.0 as u32
+                            && !IsZoomed(w.hwnd).as_bool()
+                            && !IsIconic(w.hwnd).as_bool()
+                            && GetWindowRect(w.hwnd, &mut cur).is_ok()
+                        {
+                            // Screen to workspace coordinates (the saved kind).
+                            let (work, full) = win::monitor_of(Some(w.hwnd));
+                            let (dx, dy) = (work.left - full.left, work.top - full.top);
+                            let now = RECT { left: cur.left - dx, top: cur.top - dy, right: cur.right - dx, bottom: cur.bottom - dy };
+                            if now.right - now.left > 200 && now.bottom - now.top > 200 {
+                                r = now;
+                            }
+                        }
                         let max = p.showCmd == SW_SHOWMAXIMIZED.0 as u32
                             || (p.showCmd == SW_SHOWMINIMIZED.0 as u32 && (p.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
                         (Some((r.left, r.top, r.right - r.left, r.bottom - r.top)), max)
@@ -1955,6 +2321,16 @@ impl App {
     }
 
     fn layout(&mut self, wi: usize) {
+        // Minimized: the page is only hidden, not resized to nothing (it would reflow, and jump
+        // when restored). Restoring lays the window out again.
+        if unsafe { IsIconic(self.windows[wi].hwnd).as_bool() } {
+            if let Some(v) = self.active_view(wi) {
+                unsafe {
+                    let _ = v.ctrl.SetIsVisible(false);
+                }
+            }
+            return;
+        }
         let (ui_rect, content, card) = self.geometry(wi);
         let scale = win::dpi_scale(self.windows[wi].hwnd);
         let radius = (10.0 * scale).round() as i32;
@@ -2005,6 +2381,9 @@ impl App {
                     if t.id == w.active {
                         let _ = v.ctrl.SetBounds(content);
                         let _ = v.ctrl.SetIsVisible(true);
+                        // It may have been in the background, or in another window, while the
+                        // window moved: its dropdowns and pickers open at the right place.
+                        let _ = v.ctrl.NotifyParentWindowPositionChanged();
                     } else {
                         let _ = v.ctrl.SetIsVisible(false);
                     }
@@ -2031,7 +2410,11 @@ impl App {
             let m = mi.rcMonitor;
             let _ = SetWindowPos(hwnd, Some(HWND_TOP), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         }
-        self.hide_popup(wi);
+        // Menus close; a page's question, the find bar and the print box stay (moved by
+        // layout) - hiding the question would answer it "no".
+        if !matches!(self.windows[wi].popup.kind, PopupKind::Box | PopupKind::Find | PopupKind::Print) {
+            self.hide_popup(wi);
+        }
         self.layout(wi);
         self.mark(wi);
         self.update_esc();
@@ -2074,7 +2457,20 @@ impl App {
         }
     }
 
+    /// Whether the window is the one in front. Keyboard focus is only moved inside the window in
+    /// front: moving it into another window's page would bring that window to the front (for a
+    /// window behind, its own WM_SETFOCUS puts the focus in place when it is activated).
+    fn is_foreground(&self, wi: usize) -> bool {
+        let h = self.windows[wi].hwnd;
+        unsafe {
+            let fg = GetForegroundWindow();
+            // The window itself, or one of its own popups (menus, page boxes) in front.
+            fg == h || (!fg.is_invalid() && GetAncestor(fg, GA_ROOTOWNER) == h)
+        }
+    }
+
     fn focus_address(&mut self, wi: usize) {
+        let fg = self.is_foreground(wi);
         let w = &mut self.windows[wi];
         w.focus_ui = true;
         if !w.ui_ready {
@@ -2082,8 +2478,10 @@ impl App {
             return;
         }
         if let Some(ui) = &w.ui {
-            unsafe {
-                let _ = ui.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            if fg {
+                unsafe {
+                    let _ = ui.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
             }
             wv::post_json(&ui.wv, r#"{"t":"focusAddress"}"#);
         }
@@ -2091,6 +2489,9 @@ impl App {
 
     fn focus_content(&mut self, wi: usize) {
         self.windows[wi].focus_ui = false;
+        if !self.is_foreground(wi) {
+            return;
+        }
         if let Some(v) = self.active_view(wi) {
             unsafe {
                 let _ = v.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -2212,7 +2613,18 @@ impl App {
     // Downloads (Searchable's own panel)
     // -----------------------------------------------------------------------------------------
 
-    fn on_download_started(&mut self, win: u64, tab: u64, op: ICoreWebView2DownloadOperation) {
+    fn on_download_started(&mut self, win: u64, tab: u64, op: ICoreWebView2DownloadOperation, private: bool) {
+        // A page preloaded while the user types never downloads anything by itself: the
+        // download is called off and so is the preload (Enter then loads the address normally).
+        if let Some(pw) = self.windows.iter().position(|w| w.prerender.as_ref().map(|t| t.id == tab).unwrap_or(false)) {
+            unsafe {
+                let _ = op.Cancel();
+            }
+            self.drop_prerender(pw);
+            return;
+        }
+        // The window the tab is in now (it may have been moved since its page was set up).
+        let win = self.find(0, tab).map(|(wi, _)| self.windows[wi].id).unwrap_or(win);
         let id = self.downloads.iter().map(|d| d.id).max().unwrap_or(0) + 1;
         let (url, path, total) = unsafe {
             let mut total = 0i64;
@@ -2226,7 +2638,10 @@ impl App {
             let t = &self.windows[wi].tabs[ti];
             if strip_fragment(&t.url) == strip_fragment(&url) {
                 let src = t.view.as_ref().map(|v| wv::source(&v.wv)).unwrap_or_default();
-                if src.is_empty() || src == "about:blank" || strip_fragment(&src) == strip_fragment(&url) {
+                // Only a tab that never showed a page was opened just for the download (a page at
+                // that very address - an export posted back to itself, an image or PDF saved from
+                // its own tab - stays as it is).
+                if src.is_empty() || src == "about:blank" {
                     if self.windows[wi].tabs.len() > 1 {
                         let wid = self.windows[wi].id;
                         if let Some(t) = self.take_tab_out(wi, tab) {
@@ -2245,7 +2660,6 @@ impl App {
                 }
             }
         }
-        let private = self.wi(win).map(|wi| self.windows[wi].private).unwrap_or(false);
         self.downloads.insert(0, store::Download { id, url, path, total, received: 0, state: "progress".into(), ts: now_ms(), reason: String::new(), private });
         self.downloads.truncate(200);
         self.save_downloads();
@@ -2323,8 +2737,13 @@ impl App {
                     d.reason.clear();
                 } else if r == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
                     d.state = "cancelled".into();
-                } else if r == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED || (d.state == "paused" && get_bool(|b| op.CanResume(b))) {
+                } else if r == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED || get_bool(|b| op.CanResume(b)) {
+                    // Paused by the user, or cut off (network, timeout...) in a way the engine
+                    // can pick up again: it waits with a Resume button instead of starting over.
                     d.state = "paused".into();
+                    if r != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+                        d.reason = download_reason(r).to_string();
+                    }
                 } else {
                     d.state = "failed".into();
                     d.reason = download_reason(r).to_string();
@@ -2351,13 +2770,19 @@ impl App {
         if changed {
             log(&format!("download {id}: {} {}/{} {}", d.state, d.received, d.total, d.reason));
         }
-        if matches!(d.state.as_str(), "done" | "cancelled" | "failed") {
+        let ended = matches!(d.state.as_str(), "done" | "cancelled" | "failed");
+        let private = d.private;
+        if ended {
             self.dl_ops.remove(&id);
             self.dl_started.remove(&id);
             self.dl_tabs.remove(&id);
             self.dl_held.remove(&id);
             self.dl_held_since.remove(&id);
             self.release_dl_hosts();
+            if private {
+                // A private session already over: it leaves the list now.
+                self.forget_private_downloads();
+            }
         }
         // Saved when its state changes (not for every byte); shown at most 4 times a second.
         if changed {
@@ -2444,18 +2869,57 @@ impl App {
         self.downloads.iter().filter(|d| self.dl_ops.contains_key(&d.id) && (d.state == "progress" || d.state == "paused")).count()
     }
 
+    fn live_private_downloads(&self) -> usize {
+        self.downloads
+            .iter()
+            .filter(|d| d.private && self.dl_ops.contains_key(&d.id) && (d.state == "progress" || d.state == "paused"))
+            .count()
+    }
+
+    /// Whether closing this window ends the private session (it is the last private window).
+    fn ends_private_session(&self, wi: usize) -> bool {
+        self.windows[wi].private && self.windows.iter().filter(|w| w.private).count() == 1
+    }
+
+    /// Once no private window is open, that private session's downloads leave the list (the
+    /// files stay where they were saved).
+    fn forget_private_downloads(&mut self) {
+        if self.windows.iter().any(|w| w.private) {
+            return;
+        }
+        let before = self.downloads.len();
+        let live = &self.dl_ops;
+        self.downloads.retain(|d| !d.private || live.contains_key(&d.id));
+        if self.downloads.len() != before {
+            self.mark_all();
+            self.push_downloads();
+        }
+    }
+
     /// Before Searchable closes (last window, or Quit) with downloads running: asks first.
     /// Returns true when closing can go ahead now.
     fn confirm_close(&mut self, wi: usize, all: bool) -> bool {
-        let live = self.live_downloads();
-        if live == 0 || self.quit_ok || !(all || self.windows.len() == 1) {
+        if self.quit_ok || self.close_ok.remove(&self.windows[wi].id) {
+            return true;
+        }
+        // Downloads end only with Searchable (a closed window's live on hidden), and private
+        // ones with the private session (a page kept for them would keep that session alive).
+        let live = if all || self.windows.len() == 1 {
+            self.live_downloads()
+        } else if self.ends_private_session(wi) {
+            self.live_private_downloads()
+        } else {
+            0
+        };
+        let typed = 0;
+        if live == 0 {
             return true;
         }
         let w = &self.windows[wi];
-        let asking = matches!(w.pending, Some(Pending::Quit { .. })) || w.pending_queue.iter().any(|p| matches!(p, Pending::Quit { .. }));
+        let asking = matches!(w.pending, Some(Pending::Quit { tab: 0, .. })) || w.pending_queue.iter().any(|p| matches!(p, Pending::Quit { tab: 0, .. }));
         if !asking {
             let win = w.id;
-            self.windows[wi].pending_queue.push_back(Pending::Quit { win, all, count: live });
+            self.windows[wi].pending_queue.push_back(Pending::Quit { win, all, count: live, typed, tab: 0 });
             // A menu or panel makes way for the question (a page's own question goes first).
             if !matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip | PopupKind::Box) {
                 self.hide_popup(wi);
@@ -2588,17 +3052,19 @@ impl App {
                     }
                     if let Some(d) = self.downloads.iter_mut().find(|d| d.id == num) {
                         d.state = "progress".into();
+                        d.reason.clear();
                     }
                 }
             }
             "dlretry" => {
                 let url = self.downloads.iter().find(|d| d.id == num).map(|d| d.url.clone()).unwrap_or_default();
-                self.downloads.retain(|d| d.id != num);
-                if url.starts_with("http") {
-                    if let Some(v) = self.active_view(wi) {
-                        // Starting the address again in the current page triggers a new download.
-                        wv::navigate(&v.wv, &url);
-                    }
+                // Only a web address can be fetched again (one made by a page's script can't).
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    self.downloads.retain(|d| d.id != num);
+                    // In a background tab, not over the page on screen: a tab opened only for a
+                    // download goes away by itself once the download starts.
+                    self.hide_popup(wi);
+                    self.open_tab(wi, &url, false, None);
                 }
             }
             "dlremove" => {
@@ -2840,8 +3306,20 @@ impl App {
         (pt.x, pt.y)
     }
 
+    /// The tab id of the Glance open over this window, if any.
+    fn glance_tab_in(&self, wi: usize) -> Option<u64> {
+        let g = self.glance.as_ref()?;
+        (g.win == self.windows[wi].id).then_some(g.tab.id)
+    }
+
     fn queue_pending(&mut self, p: Pending) {
-        let Some((wi, _)) = self.find(0, p.tab()) else {
+        let tab = p.tab();
+        let wi = match self.find(0, tab) {
+            Some((wi, _)) => Some(wi),
+            // The Glance's page asks in the window under it.
+            None => self.glance.as_ref().filter(|g| g.tab.id == tab).and_then(|g| self.wi(g.win)),
+        };
+        let Some(wi) = wi else {
             // A page preloaded while typing can't ask anything (and refused, it would be shown
             // with e.g. a failed sign-in): it is dropped, and Enter loads the address normally.
             let tab = p.tab();
@@ -2862,10 +3340,11 @@ impl App {
             return;
         }
         // Requests from closed tabs are refused; background tabs wait until they are shown.
+        let glance = self.glance_tab_in(wi);
         let mut i = 0;
         while i < self.windows[wi].pending_queue.len() {
             let t = self.windows[wi].pending_queue[i].tab();
-            if t != 0 && self.ti(wi, t).is_none() {
+            if t != 0 && self.ti(wi, t).is_none() && Some(t) != glance {
                 if let Some(p) = self.windows[wi].pending_queue.remove(i) {
                     p.resolve(false, &json!({"save": false}));
                 }
@@ -2874,10 +3353,12 @@ impl App {
             }
         }
         let active = self.windows[wi].active;
+        // Asked now: the page in front, the Glance over it, or the window itself.
+        let shown = move |t: u64| t == active || t == 0 || Some(t) == glance;
         // The find bar and print box stay open until closed: a question from the page in front
         // takes their place (else the page would wait, looking frozen, behind them).
         if matches!(self.windows[wi].popup.kind, PopupKind::Find | PopupKind::Print)
-            && self.windows[wi].pending_queue.iter().any(|p| p.tab() == active || p.tab() == 0)
+            && self.windows[wi].pending_queue.iter().any(|p| shown(p.tab()))
         {
             self.hide_popup(wi);
             if self.windows[wi].pending.is_some() {
@@ -2887,14 +3368,20 @@ impl App {
         if !matches!(self.windows[wi].popup.kind, PopupKind::None | PopupKind::Tip) || !self.windows[wi].popup.ready || self.windows[wi].popup.view.is_none() {
             return;
         }
-        let Some(pos) = self.windows[wi].pending_queue.iter().position(|p| p.tab() == active || p.tab() == 0) else { return };
+        let Some(pos) = self.windows[wi].pending_queue.iter().position(|p| shown(p.tab())) else { return };
         let Some(p) = self.windows[wi].pending_queue.remove(pos) else { return };
         let tab = p.tab();
         let page_host = |u: &str| {
             let h = host_of(u);
             if h.is_empty() { "This page".to_string() } else { h.trim_start_matches("www.").to_string() }
         };
-        let tab_url = self.windows[wi].tabs.iter().find(|t| t.id == tab).map(|t| t.url.clone()).unwrap_or_default();
+        let tab_url = self.windows[wi]
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .map(|t| t.url.clone())
+            .or_else(|| self.glance.as_ref().filter(|g| g.tab.id == tab).map(|g| g.tab.url.clone()))
+            .unwrap_or_default();
         let b = unsafe {
             match &p {
                 Pending::Dialog(_, a, _) => {
@@ -2947,10 +3434,27 @@ impl App {
                     json!({"icon":"info","title":"This page isn\u{2019}t responding","text": format!("{who} is busy or stuck. You can wait for it, or reload it (unsaved changes on it may be lost)."),
                         "buttons": [{"id":"cancel","label":"Wait"},{"id":"ok","label":"Reload","primary":true,"accept":true}]})
                 }
-                Pending::Quit { count, .. } => {
-                    let what = if *count == 1 { "A download is".to_string() } else { format!("{count} downloads are") };
-                    json!({"icon":"download","title":"Close Searchable?","text": format!("{what} still running and will be canceled if you close Searchable now."),
-                        "buttons": [{"id":"cancel","label":"Keep downloading"},{"id":"ok","label":"Close anyway","primary":true,"accept":true}]})
+                Pending::Quit { count, typed, tab, all, .. } => {
+                    if *tab != 0 {
+                        let page = self.find(0, *tab).map(|(w, i)| page_host(&self.windows[w].tabs[i].url)).unwrap_or_else(|| "this page".into());
+                        json!({"icon":"edit","title":"Leave this page?","text": format!("Text you typed on {page} may not be saved."),
+                            "buttons": [{"id":"cancel","label":"Stay"},{"id":"ok","label":"Leave","primary":true,"accept":true}]})
+                    } else {
+                        let quitting = *all || self.windows.len() == 1;
+                        let title = if quitting { "Close Searchable?" } else { "Close this window?" };
+                        let mut why = Vec::new();
+                        if *count > 0 {
+                            let what = if *count == 1 { "A download is".to_string() } else { format!("{count} downloads are") };
+                            why.push(format!("{what} still running and will be canceled."));
+                        }
+                        if *typed > 0 {
+                            let what = if *typed == 1 { "a page".to_string() } else { format!("{typed} pages") };
+                            why.push(format!("Text you typed on {what} may not be saved."));
+                        }
+                        let keep = if *count > 0 { "Keep downloading" } else { "Cancel" };
+                        json!({"icon": if *count > 0 { "download" } else { "edit" },"title": title,"text": why.join(" "),
+                            "buttons": [{"id":"cancel","label":keep},{"id":"ok","label":"Close anyway","primary":true,"accept":true}]})
+                    }
                 }
                 Pending::External(_, a, _) => {
                     let uri = get_str(|s| a.Uri(s));
@@ -2976,9 +3480,14 @@ impl App {
     /// Called whenever the popup is about to show something else or hide: unanswered page boxes
     /// are cancelled/denied and the find highlight is cleared.
     fn popup_closing(&mut self, wi: usize) {
+        self.windows[wi].popup.wants_focus = false;
         match self.windows[wi].popup.kind {
             PopupKind::Box => {
                 if let Some(p) = self.windows[wi].pending.take() {
+                    // A "leave site?" dismissed: the tab stays (it may be asked to close again).
+                    if let Pending::Dialog(t, ..) = &p {
+                        self.closing.remove(t);
+                    }
                     p.resolve(false, &json!({"save": false}));
                 }
                 // Further requests are shown once the popup is free again (see hide_popup).
@@ -3008,8 +3517,9 @@ impl App {
         self.show_popup(wi, PopupKind::Print, json!({"width": width, "print": {"printers": printers, "default": default, "title": title}}), anchor, false);
     }
 
-    fn print_now(&mut self, wi: usize, o: &Value, pdf: Option<PathBuf>) {
-        let (Some(v), Some(env)) = (self.active_view(wi), self.env.clone()) else { return };
+    fn print_now(&mut self, tab: u64, o: &Value, pdf: Option<PathBuf>) {
+        let v = self.find(0, tab).and_then(|(wi, ti)| self.windows[wi].tabs[ti].view.clone());
+        let (Some(v), Some(env)) = (v, self.env.clone()) else { return };
         let Ok(env6) = env.cast::<ICoreWebView2Environment6>() else { return };
         unsafe {
             let Ok(ps) = env6.CreatePrintSettings() else { return };
@@ -3399,14 +3909,40 @@ impl App {
                 let _ = KillTimer(Some(self.msg_hwnd), win::TIMER_ANIM);
             }
         }
-        let Some(g) = self.glance.take() else { return };
+        let Some(mut g) = self.glance.take() else { return };
         self.update_esc();
-        unsafe {
-            if let Some(v) = &g.tab.view {
-                let _ = v.ctrl.Close();
+        // A question its page was asking goes with it (answered no; the rest of its queue is
+        // dropped by next_pending).
+        if let Some(wi) = self.wi(g.win) {
+            if self.windows[wi].pending.as_ref().map(|p| p.tab() == g.tab.id).unwrap_or(false) {
+                self.hide_popup(wi);
+            } else {
+                self.next_pending(wi);
             }
-            let _ = DestroyWindow(g.hwnd);
-            let _ = DestroyWindow(g.dim);
+        }
+        // A download started in the preview would be cancelled with its page: the page lives
+        // on hidden (in the preview's window) until the download ends, like a closed tab's.
+        let owner = self.wi(g.win).map(|wi| (self.windows[wi].id, self.windows[wi].hwnd));
+        let keep = self.tab_downloading(g.tab.id) && g.tab.view.is_some() && owner.is_some();
+        unsafe {
+            if let (true, Some((wid, oh))) = (keep, owner) {
+                if let Some(v) = &g.tab.view {
+                    let _ = v.ctrl.SetIsVisible(false);
+                    let _ = v.ctrl.SetParentWindow(oh);
+                }
+                let hwnd = g.hwnd;
+                let dim = g.dim;
+                let tab = std::mem::replace(&mut g.tab, new_tab_state(0, "", ""));
+                self.dl_hosts.push((wid, tab));
+                let _ = DestroyWindow(hwnd);
+                let _ = DestroyWindow(dim);
+            } else {
+                if let Some(v) = &g.tab.view {
+                    let _ = v.ctrl.Close();
+                }
+                let _ = DestroyWindow(g.hwnd);
+                let _ = DestroyWindow(g.dim);
+            }
         }
         if let Some(wi) = self.wi(g.win) {
             let hwnd = self.windows[wi].hwnd;
@@ -3437,6 +3973,16 @@ impl App {
             }
             9 => self.glance_layout(),
             10 => self.glance_title(),
+            11 => {
+                // The Glance window got the keyboard (its header was clicked): on to its page.
+                let Some(g) = &self.glance else { return };
+                let front = unsafe { GetForegroundWindow() } == g.hwnd;
+                if let (true, Some(v)) = (front, g.tab.view.as_ref()) {
+                    unsafe {
+                        let _ = v.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -3445,8 +3991,19 @@ impl App {
     // Link-address bubble
     // -----------------------------------------------------------------------------------------
 
+    /// Hides the link-address bubble of a window (the page under it changed or moved).
+    fn hide_status(&self, wi: usize) {
+        win::set_status(self.windows[wi].status, "", 0, 0, 0, 1.0, is_dark());
+    }
+
     fn on_status_text(&mut self, tab: u64, text: String) {
         let Some((wi, _)) = self.find(0, tab) else { return };
+        // Hiding is always fine (it may come from the tab just left); showing only for the
+        // page in front.
+        if text.is_empty() {
+            self.hide_status(wi);
+            return;
+        }
         let w = &self.windows[wi];
         if w.active != tab {
             return;
@@ -3498,6 +4055,19 @@ impl App {
     }
 
     fn send_state(&mut self, wi: usize) {
+        // The window's title (taskbar, Alt+Tab, screen readers): its page, then Searchable.
+        let title = {
+            let w = &self.windows[wi];
+            let page = w.tabs.iter().find(|t| t.id == w.active).map(tab_title).unwrap_or_default();
+            let app = if w.private { "Searchable (Private)" } else { "Searchable" };
+            if page.trim().is_empty() { app.to_string() } else { format!("{} - {app}", page.trim()) }
+        };
+        if self.windows[wi].title != title {
+            unsafe {
+                let _ = SetWindowTextW(self.windows[wi].hwnd, &HSTRING::from(title.as_str()));
+            }
+            self.windows[wi].title = title;
+        }
         let dark = is_dark();
         let w = &self.windows[wi];
         if !w.ui_ready {
@@ -3531,7 +4101,10 @@ impl App {
                     "fwd": t.fwd || (t.url == NEWTAB_URL && t.newtab_fwd.is_some()),
                     "loading": t.loading,
                     // No lock for a site whose invalid certificate the user chose to accept.
-                    "secure": t.url.starts_with("https://") && !CERT_ALLOW.with(|c| c.borrow().contains(&host_of(&t.url))),
+                    "secure": t.url.starts_with("https://") && t.cert_page.borrow().is_empty() && {
+                        let h = host_of(&t.url);
+                        !CERT_ALLOW.with(|c| c.borrow().iter().any(|(p, host, _)| *p == w.private && *host == h))
+                    },
                     "web": web,
                     "internal": is_internal(&t.url),
                     "bookmarked": self.bookmarks.contains(&t.url),
@@ -3546,7 +4119,15 @@ impl App {
         let ext_ok = !w.private;
         let exts = if ext_ok { self.exts.iter().filter(|(_, e)| e.enabled).count() } else { 0 };
         let acct = self.profiles.iter().find(|p| p.id == w.profile).map(|p| self.profile_json(p));
+        // A tab dragged in from elsewhere, held over this strip: where the mouse holds it.
+        let drag = match &self.tab_drag {
+            Some(d) if d.out && !d.follows && d.host == w.id && w.tabs.iter().any(|t| t.id == d.tab) => {
+                json!({"id": d.tab, "x": self.strip_x(wi, d.last), "gx": d.grab.0})
+            }
+            _ => Value::Null,
+        };
         let state = json!({
+            "drag": drag,
             "t": "state",
             "dark": dark,
             "private": w.private,
@@ -3568,10 +4149,17 @@ impl App {
     fn on_ui_msg(&mut self, wi: usize, v: Value) {
         // Popups shown while handling this message answer the toolbar request numbered `seq`.
         let id = self.windows[wi].id;
-        self.windows[wi].ui_seq_now = v["seq"].as_u64().unwrap_or(0);
+        let seq = v["seq"].as_u64().unwrap_or(0);
+        self.windows[wi].ui_seq_now = seq;
         self.on_ui_msg_inner(wi, v);
         if let Some(wi) = self.wi(id) {
             self.windows[wi].ui_seq_now = 0;
+            // Asked to open something that didn't open (a toast came instead, or there was
+            // nothing to show): the toolbar's button must not stay "open", nor its next click
+            // be taken as closing it.
+            if seq != 0 && self.windows[wi].popup.ui_seq != seq {
+                self.ui_post(wi, &json!({"t": "popupClosed", "kind": "menu", "seq": seq}));
+            }
         }
     }
 
@@ -3640,10 +4228,17 @@ impl App {
                 }
             }
             "moveTab" => {
-                if let (Some(id), Some(to)) = (v["id"].as_u64(), v["index"].as_u64()) {
+                // Dropped before tab `before` (null: at the end).
+                if let Some(id) = v["id"].as_u64() {
+                    if self.tab_drag.as_ref().map(|d| d.tab == id && !d.out).unwrap_or(false) {
+                        self.tab_drag_stop();
+                    }
                     if let Some(from) = self.ti(wi, id) {
                         let t = self.windows[wi].tabs.remove(from);
-                        let to = (to as usize).min(self.windows[wi].tabs.len());
+                        let to = match v["before"].as_u64() {
+                            Some(b) => self.ti(wi, b).unwrap_or(self.windows[wi].tabs.len()),
+                            None => self.windows[wi].tabs.len(),
+                        };
                         self.windows[wi].tabs.insert(to, t);
                         self.session_dirty = true;
                         self.mark(wi);
@@ -3731,7 +4326,13 @@ impl App {
                             None => self.bookmarks.items.iter().position(|x| x.url == b && (x.folder.is_empty() || x.folder == "Bookmarks bar")),
                         })
                         .unwrap_or_else(|| {
-                            self.bookmarks.items.iter().rposition(|x| x.folder.is_empty() || x.folder == "Bookmarks bar").map(|i| i + 1).unwrap_or(self.bookmarks.items.len())
+                            // The end: after everything on the bar, the bar's folders included.
+                            self.bookmarks
+                                .items
+                                .iter()
+                                .rposition(|x| x.folder.is_empty() || x.folder == "Bookmarks bar" || x.folder.starts_with("Bookmarks bar / "))
+                                .map(|i| i + 1)
+                                .unwrap_or(self.bookmarks.items.len())
                         });
                     self.bookmarks.items.insert(to.min(self.bookmarks.items.len()), item);
                     self.bookmarks.save();
@@ -3773,6 +4374,11 @@ impl App {
             }
             "downloads" => {
                 if self.windows[wi].popup.kind == PopupKind::Downloads && v["open"] == true {
+                    // Already open: it now answers this request (its close must reach the toolbar).
+                    let seq = self.windows[wi].ui_seq_now;
+                    if seq != 0 {
+                        self.windows[wi].popup.ui_seq = seq;
+                    }
                     self.push_downloads();
                 } else if self.windows[wi].popup.kind == PopupKind::Downloads {
                     self.hide_popup(wi);
@@ -3795,7 +4401,7 @@ impl App {
                 self.show_popup(wi, PopupKind::Accounts, json!({"items": items, "width": 300}), anchor, true);
                 self.check_account(wi, false);
             }
-            "menu" | "tabMenu" | "extMenu" => {
+            "menu" | "tabMenu" | "extMenu" | "stripMenu" => {
                 let x = v["x"].as_f64().unwrap_or(0.0);
                 let y = v["y"].as_f64().unwrap_or(0.0);
                 let anchor = self.ui_to_screen(wi, x, y);
@@ -3812,6 +4418,15 @@ impl App {
                         let id = v["id"].as_u64().unwrap_or(0);
                         let items = self.tab_menu(wi, id);
                         self.show_popup(wi, PopupKind::TabMenu(id), json!({"items": items, "width": 232}), anchor, false);
+                    }
+                    "stripMenu" => {
+                        // The tab strip's free space (as in Chrome).
+                        let none = self.windows[wi].closed.is_empty();
+                        let items = json!([
+                            {"type":"item","id":"newTab","label":"New tab","kbd":"Ctrl+T","icon":"plus"},
+                            {"type":"item","id":"reopenTab","label":"Reopen closed tab","kbd":"Ctrl+Shift+T","icon":"reload","disabled": none},
+                        ]);
+                        self.show_popup(wi, PopupKind::TabMenu(0), json!({"items": items, "width": 252}), anchor, false);
                     }
                     _ => {
                         self.windows[wi].ext_anchor = anchor;
@@ -3876,35 +4491,65 @@ impl App {
                     self.hide_popup(wi);
                 }
             }
-            "dragOut" => {
-                let mut pt = POINT::default();
-                unsafe {
-                    let _ = GetCursorPos(&mut pt);
-                }
-                let payload = json!({"width": 240, "ghost": {"title": v["title"], "favicon": v["favicon"]}});
-                self.show_popup(wi, PopupKind::Ghost, payload, (pt.x + 14, pt.y + 10), false);
-            }
-            "dragMove" => {
-                if self.windows[wi].popup.kind == PopupKind::Ghost {
-                    let mut pt = POINT::default();
-                    unsafe {
-                        let _ = GetCursorPos(&mut pt);
-                        self.windows[wi].popup.anchor = (pt.x + 14, pt.y + 10);
-                        let _ = SetWindowPos(self.windows[wi].popup.hwnd, None, pt.x + 14, pt.y + 10, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            "dragStart" => {
+                // A tab started moving along its strip (Esc and a release the toolbar misses
+                // are watched from here).
+                if let Some(id) = v["id"].as_u64() {
+                    if self.tab_drag_begin(wi, id) {
+                        if let Some(d) = self.tab_drag.as_mut() {
+                            d.touch = v["touch"].as_bool().unwrap_or(false);
+                        }
                     }
                 }
             }
-            "dragIn" => {
-                if self.windows[wi].popup.kind == PopupKind::Ghost {
-                    self.hide_popup(wi);
+            "dragEnd" => {
+                // The toolbar called its drag off (nothing moved).
+                if let Some(id) = v["id"].as_u64() {
+                    if self.tab_drag.as_ref().map(|d| d.tab == id && !d.out).unwrap_or(false) {
+                        self.tab_drag_stop();
+                    }
+                }
+            }
+            "dragOut" => {
+                if let Some(id) = v["id"].as_u64() {
+                    let f = |k: &str| v[k].as_f64().filter(|x| x.is_finite()).unwrap_or(0.0);
+                    self.tab_drag_out(wi, id, (f("gx"), f("gy")), (f("x0"), f("y0")), v["touch"].as_bool().unwrap_or(false));
+                }
+            }
+            "dragMove" => {
+                if self.tab_drag.as_ref().map(|d| d.out).unwrap_or(false) {
+                    self.tab_drag_tick();
                 }
             }
             "dropOut" => {
-                if self.windows[wi].popup.kind == PopupKind::Ghost {
-                    self.hide_popup(wi);
-                }
                 if let Some(id) = v["id"].as_u64() {
-                    self.drop_tab(wi, id);
+                    if self.tab_drag.as_ref().map(|d| d.tab == id && d.out).unwrap_or(false) {
+                        self.tab_drag_finish();
+                    }
+                }
+            }
+            "dropLink" => {
+                // A link (or text) dropped on the tab strip: onto a tab it opens there, else in a
+                // new tab at that place. Only web pages and files (no scripts or browser pages).
+                let text = v["text"].as_str().unwrap_or("").trim();
+                let first = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
+                let url = resolve_input(first, &self.settings.search);
+                let lower = url.to_ascii_lowercase();
+                // (Script links aren't searched for either.)
+                let script = ["javascript:", "vbscript:", "blob:"].iter().any(|s| first.to_ascii_lowercase().starts_with(s));
+                if !first.is_empty() && !script && ["http://", "https://", "file://"].iter().any(|s| lower.starts_with(s)) {
+                    match v["onto"].as_u64().filter(|&t| self.ti(wi, t).is_some()) {
+                        Some(tab) => {
+                            self.activate_tab(wi, tab);
+                            self.navigate(wi, tab, &url);
+                        }
+                        None => {
+                            let at = v["before"].as_u64().and_then(|b| self.ti(wi, b));
+                            let n = self.windows[wi].tabs.len();
+                            self.open_tab(wi, &url, true, Some(at.unwrap_or(n)));
+                        }
+                    }
+                    self.focus_content(wi);
                 }
             }
             "warm" => {
@@ -3960,10 +4605,22 @@ impl App {
     // -----------------------------------------------------------------------------------------
 
     fn show_popup(&mut self, wi: usize, kind: PopupKind, mut payload: Value, anchor: (i32, i32), align_right: bool) {
+        let showing_question = self.windows[wi].popup.kind == PopupKind::Box && self.windows[wi].pending.is_some();
+        // A page's question comes first: the find bar and print box wait until it is answered.
+        if showing_question && matches!(kind, PopupKind::Find | PopupKind::Print) {
+            return;
+        }
         if kind != PopupKind::Context {
             self.ctx_cancel(wi);
         }
         if kind != self.windows[wi].popup.kind {
+            // Something else opening (a menu, suggestions, the right-click menu) doesn't answer
+            // the question: it waits, and comes back when that closes (see hide_popup).
+            if showing_question && kind != PopupKind::Box {
+                if let Some(p) = self.windows[wi].pending.take() {
+                    self.windows[wi].pending_queue.push_front(p);
+                }
+            }
             self.popup_closing(wi);
             self.windows[wi].popup.watched = false;
         }
@@ -4002,7 +4659,6 @@ impl App {
             PopupKind::Suggest => "suggest",
             PopupKind::BookmarkBox => "bookmark",
             PopupKind::AccountEdit => "acctEdit",
-            PopupKind::Ghost => "ghost",
             PopupKind::Tip => "tip",
             PopupKind::Downloads => "downloads",
             PopupKind::Box => "box",
@@ -4018,15 +4674,32 @@ impl App {
 
     fn place_popup(&mut self, wi: usize, w_css: f64, h_css: f64) {
         let hwnd = self.windows[wi].hwnd;
+        // A minimized window shows nothing (it is placed again when restored).
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            return;
+        }
         let scale = win::dpi_scale(hwnd);
+        let fg = self.is_foreground(wi);
+        // The highest of the window's own layers: the Glance (over its dimmed backdrop) if one
+        // is open, else the window itself.
+        let group_top = self.glance.as_ref().filter(|g| g.win == self.windows[wi].id).map(|g| g.hwnd).unwrap_or(hwnd);
         let p = &mut self.windows[wi].popup;
         if p.kind == PopupKind::None {
             return;
         }
         let Some(view) = p.view.clone() else { return };
-        let w = (w_css * scale).round() as i32;
-        let h = (h_css * scale).round() as i32;
         let (ax, ay) = p.anchor;
+        let work = unsafe {
+            let mon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork)
+        };
+        let w = (w_css * scale).round() as i32;
+        let mut h = (h_css * scale).round() as i32;
+        // Never taller than the screen: a long menu scrolls inside (see popup.html).
+        if let Some(r) = work {
+            h = h.min(r.bottom - r.top).max(1);
+        }
         let (mut x, mut y) = match (p.kind, p.tip_side) {
             (PopupKind::Tip, 1) => (ax, ay - h / 2),
             (PopupKind::Tip, 2) => (ax - w, ay - h / 2),
@@ -4034,32 +4707,48 @@ impl App {
             _ => (if p.align_right { ax - w } else { ax }, ay),
         };
         unsafe {
-            let mon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                let r = mi.rcWork;
+            if let Some(r) = work {
                 x = x.min(r.right - w).max(r.left);
                 if y + h > r.bottom {
                     y = (r.bottom - h).max(r.top);
                 }
             }
             // Boxes with text fields take keyboard focus; menus and suggestions never steal it.
-            let activate = matches!(p.kind, PopupKind::BookmarkBox | PopupKind::AccountEdit | PopupKind::Find | PopupKind::Print)
+            let focusable = matches!(p.kind, PopupKind::BookmarkBox | PopupKind::AccountEdit | PopupKind::Find | PopupKind::Print)
                 || (p.kind == PopupKind::Box && !p.passive);
+            // Only in the window in front, and only when it appears (or still has the focus):
+            // moving the window doesn't pull the focus back from the page into a find bar.
+            let activate = focusable && fg && (!p.visible || p.active);
             let ex = GetWindowLongW(p.hwnd, GWL_EXSTYLE) as u32;
-            let want = if activate { ex & !WS_EX_NOACTIVATE.0 } else { ex | WS_EX_NOACTIVATE.0 };
+            let want = if focusable { ex & !WS_EX_NOACTIVATE.0 } else { ex | WS_EX_NOACTIVATE.0 };
             if want != ex {
                 SetWindowLongW(p.hwnd, GWL_EXSTYLE, want as i32);
             }
+            // In front of its own window (and its Glance) - not over other apps when that window
+            // is behind them.
+            let after = if fg { HWND_TOP } else { GetWindow(group_top, GW_HWNDPREV).unwrap_or(HWND_TOP) };
             let flags = if activate { SWP_SHOWWINDOW } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
-            let _ = SetWindowPos(p.hwnd, Some(HWND_TOP), x, y, w, h, flags);
+            let _ = SetWindowPos(p.hwnd, Some(after), x, y, w, h, flags);
             let _ = view.ctrl.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
             let _ = view.ctrl.NotifyParentWindowPositionChanged();
             if activate {
                 let _ = SetForegroundWindow(p.hwnd);
                 let _ = view.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
-            p.active = activate;
+            if focusable && !fg && !p.visible && p.kind == PopupKind::Box {
+                // A page in a window behind asks something: its taskbar button flashes, and the
+                // box takes the focus once the window is brought to the front.
+                p.wants_focus = true;
+                let mut fi = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                    uCount: 0,
+                    dwTimeout: 0,
+                };
+                let _ = FlashWindowEx(&mut fi);
+            }
+            p.active = activate || (p.active && fg);
         }
         p.visible = true;
         let first = !std::mem::replace(&mut p.watched, true);
@@ -4157,7 +4846,7 @@ impl App {
                 let values = v["values"].clone();
                 let p = self.windows[wi].pending.take();
                 let quit = match &p {
-                    Some(Pending::Quit { win, all, .. }) => Some((*win, *all)),
+                    Some(Pending::Quit { win, all, tab, count, .. }) => Some((*win, *all, *tab, *count)),
                     _ => None,
                 };
                 let reload = match &p {
@@ -4172,23 +4861,57 @@ impl App {
                     }
                 }
                 if let Some(p) = p {
+                    // "Stay" on a leave-site question: the tab isn't closing any more.
+                    if let (Pending::Dialog(t, ..), false) = (&p, accept) {
+                        self.closing.remove(t);
+                    }
                     p.resolve(accept, &values);
                 }
                 // The next waiting request (if any) is shown by hide_popup.
                 self.hide_popup(wi);
                 self.focus_content(wi);
-                if let (Some((win, all)), true) = (quit, accept) {
-                    // Running downloads end with Searchable: record that before closing.
-                    self.quit_ok = true;
-                    let live: Vec<u64> = self.dl_ops.keys().copied().collect();
-                    for d in self.downloads.iter_mut().filter(|d| live.contains(&d.id)) {
-                        d.state = "cancelled".into();
-                        d.reason = "Stopped when Searchable closed".into();
+                if let (Some((win, all, tab, count)), true) = (quit, accept) {
+                    if tab != 0 {
+                        // "Leave this page?" answered Leave: the tab closes without asking again.
+                        if let Some((twi, _)) = self.find(0, tab) {
+                            self.close_ok.insert(tab);
+                            self.close_tab(twi, tab);
+                        }
+                        return;
                     }
-                    self.save_downloads();
+                    if all || self.windows.len() == 1 {
+                        // Running downloads end with Searchable: record that before closing.
+                        self.quit_ok = true;
+                        if count > 0 {
+                            let live: Vec<u64> = self.dl_ops.keys().copied().collect();
+                            for d in self.downloads.iter_mut().filter(|d| live.contains(&d.id)) {
+                                d.state = "cancelled".into();
+                                d.reason = "Stopped when Searchable closed".into();
+                            }
+                            self.save_downloads();
+                        }
+                    }
                     if all {
                         self.quit();
                     } else if let Some(wi) = self.wi(win) {
+                        if count > 0 && self.windows.len() > 1 && self.ends_private_session(wi) {
+                            // The private session ends: so do its downloads.
+                            let live: Vec<(u64, ICoreWebView2DownloadOperation)> = self
+                                .downloads
+                                .iter()
+                                .filter(|d| d.private)
+                                .filter_map(|d| self.dl_ops.get(&d.id).map(|op| (d.id, op.clone())))
+                                .collect();
+                            for (id, op) in live {
+                                unsafe {
+                                    let _ = op.Cancel();
+                                }
+                                if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                                    d.reason = "Stopped when the private window closed".into();
+                                }
+                            }
+                        }
+                        self.close_ok.insert(win);
                         self.close_window(wi);
                     }
                     return;
@@ -4210,16 +4933,17 @@ impl App {
                 self.hide_popup(wi);
                 if v["pdf"].as_bool().unwrap_or(false) {
                     let owner = self.windows[wi].hwnd;
-                    let win = self.windows[wi].id;
+                    let tab = self.windows[wi].active;
                     let name = self.active_ti(wi).map(|ti| tab_title(&self.windows[wi].tabs[ti])).unwrap_or_default();
                     let name: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { ' ' } else { c }).collect::<String>().trim().chars().take(80).collect();
                     let opts = v.clone();
                     defer(move || {
                         let p = sys::save_pdf_dialog(owner, &format!("{}.pdf", if name.is_empty() { "Page" } else { &name }));
-                        dispatch(Ev::PrintPdf(win, opts, p));
+                        dispatch(Ev::PrintPdf(tab, opts, p));
                     });
                 } else {
-                    self.print_now(wi, &v, None);
+                    let tab = self.windows[wi].active;
+                    self.print_now(tab, &v, None);
                 }
             }
             "findClose" => {
@@ -4297,6 +5021,8 @@ impl App {
                 let i = v["i"].as_u64().unwrap_or(0) as usize;
                 if let Some(url) = self.windows[wi].suggestions.get(i).cloned() {
                     self.hide_popup(wi);
+                    // The toolbar ends the typing (no draft of the typed text stays behind).
+                    self.ui_post(wi, &json!({"t": "picked"}));
                     if !self.swap_prerender(wi, &url) {
                         let active = self.windows[wi].active;
                         self.navigate(wi, active, &url);
@@ -4356,6 +5082,9 @@ impl App {
         let t = &self.windows[wi].tabs[ti];
         let n = self.windows[wi].tabs.len();
         json!([
+            {"type":"item","id":format!("tab:newright:{id}"),"label":"New tab to the right","icon":"plus"},
+            {"type":"item","id":format!("tab:newwin:{id}"),"label":"Move tab to new window","icon":"window","disabled": n < 2},
+            {"type":"sep"},
             {"type":"item","id":format!("tab:reload:{id}"),"label":"Reload","icon":"reload"},
             {"type":"item","id":format!("tab:dup:{id}"),"label":"Duplicate","icon":"copy"},
             {"type":"item","id":format!("tab:mute:{id}"),"label": if t.muted { "Unmute site" } else { "Mute site" },"icon": if t.muted { "sound" } else { "mute" }},
@@ -4398,10 +5127,33 @@ impl App {
                     }
                 }
                 "dup" => {
-                    let url = self.windows[wi].tabs[ti].url.clone();
-                    self.open_tab(wi, &url, true, Some(ti + 1));
+                    let (url, profile) = (self.windows[wi].tabs[ti].url.clone(), self.windows[wi].tabs[ti].profile.clone());
+                    self.open_tab_in(wi, &url, true, Some(ti + 1), &profile);
                 }
                 "mute" => self.toggle_mute(wi, tid),
+                "newright" => {
+                    self.open_tab(wi, NEWTAB_URL, true, Some(ti + 1));
+                }
+                "newwin" => {
+                    // Its own window, next to this one (the page keeps running).
+                    if self.windows[wi].tabs.len() > 1 {
+                        let questions = self.take_questions(wi, tid);
+                        let (private, wprofile) = (self.windows[wi].private, self.windows[wi].profile.clone());
+                        match self.take_tab_out(wi, tid) {
+                            Some(t) => {
+                                let profile = if t.profile.is_empty() { wprofile } else { t.profile.clone() };
+                                let new = self.open_window(private, &profile, Vec::new(), Some(t), 0, None, false);
+                                self.give_questions(new, questions);
+                            }
+                            None => {
+                                for p in questions {
+                                    p.resolve(false, &json!({"save": false}));
+                                }
+                            }
+                        }
+                        self.session_dirty = true;
+                    }
+                }
                 "bookmark" => {
                     let t = &self.windows[wi].tabs[ti];
                     let (u, tt) = (t.url.clone(), tab_title(t));
@@ -4500,6 +5252,7 @@ impl App {
         }
         match id {
             "newTab" => self.run_cmd(wi, Cmd::NewTab),
+            "reopenTab" => self.run_cmd(wi, Cmd::ReopenTab),
             "newWindow" => self.run_cmd(wi, Cmd::NewWindow),
             "newPrivate" => self.run_cmd(wi, Cmd::NewPrivate),
             "history" => self.run_cmd(wi, Cmd::History),
@@ -4616,6 +5369,22 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Tabs
     // -----------------------------------------------------------------------------------------
+
+    /// Opens a tab in a given account (Duplicate, Reopen closed tab): the account of the tab it
+    /// comes from, not of the tab in front. Falls back to the window's account.
+    fn open_tab_in(&mut self, wi: usize, url: &str, activate: bool, index: Option<usize>, profile: &str) -> u64 {
+        let known = profile == "main" || self.profiles.iter().any(|p| p.id == profile);
+        if self.windows[wi].private || !known || self.windows[wi].profile == profile {
+            return self.open_tab(wi, url, activate, index);
+        }
+        let saved = std::mem::replace(&mut self.windows[wi].profile, profile.to_string());
+        let id = self.open_tab(wi, url, activate, index);
+        // Activated, the tab makes its account the window's; otherwise the window keeps its own.
+        if !activate || self.windows[wi].active != id {
+            self.windows[wi].profile = saved;
+        }
+        id
+    }
 
     fn open_tab(&mut self, wi: usize, url: &str, activate: bool, index: Option<usize>) -> u64 {
         let want = self.windows[wi].profile.clone();
@@ -4818,11 +5587,23 @@ impl App {
                 v.close();
             }
         }
+        // One about to start for this window (typing paused a moment ago) is called off too.
+        if self.prerender_pending.as_ref().map(|(w, _)| *w == self.windows[wi].id).unwrap_or(false) {
+            self.prerender_pending = None;
+            unsafe {
+                let _ = KillTimer(Some(self.msg_hwnd), win::TIMER_PRERENDER);
+            }
+        }
     }
 
     /// If the page being opened was preloaded, shows it instantly in place of the new tab page.
     /// Otherwise the preloaded page is of no use any more and is closed (it would keep running
     /// hidden).
+    /// A window's preloaded page by its tab id.
+    fn prerender_tab(&mut self, tab: u64) -> Option<&mut Tab> {
+        self.windows.iter_mut().filter_map(|w| w.prerender.as_mut()).find(|p| p.id == tab)
+    }
+
     fn swap_prerender(&mut self, wi: usize, url: &str) -> bool {
         let swapped = self.try_swap_prerender(wi, url);
         if !swapped {
@@ -4896,9 +5677,9 @@ impl App {
                 }
                 self.mark(wi);
             }
-        } else {
-            self.ensure_tab_view(wi, id);
         }
+        // An unloaded tab is not loaded just because the pointer passed over it (it loads when
+        // opened).
     }
 
     fn on_tab_created(&mut self, win: u64, tab: u64, view_no: u32, ctrl: Option<ICoreWebView2Controller>) {
@@ -4932,14 +5713,31 @@ impl App {
         }
         self.windows[wi].tabs[ti].creating = false;
         log(&format!("tab created: {}", ctrl.is_some()));
-        let Some(ctrl) = ctrl else { return };
+        // The view couldn't be made: a page waiting for its new window gets an answer (none).
+        let fail = |t: &mut Tab| {
+            if let Some((args, d)) = t.new_window.take() {
+                unsafe {
+                    let _ = args.SetHandled(true);
+                    let _ = d.Complete();
+                }
+            }
+        };
+        let Some(ctrl) = ctrl else {
+            fail(&mut self.windows[wi].tabs[ti]);
+            return;
+        };
         // The tab moved to another window while its view was being made.
         let win = self.windows[wi].id;
         unsafe {
             let _ = ctrl.SetParentWindow(self.windows[wi].hwnd);
         }
-        let Ok(webview) = (unsafe { ctrl.CoreWebView2() }) else { return };
-        let Some(env) = self.env.clone() else { return };
+        let (Ok(webview), Some(env)) = (unsafe { ctrl.CoreWebView2() }, self.env.clone()) else {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            fail(&mut self.windows[wi].tabs[ti]);
+            return;
+        };
         let private = self.windows[wi].private;
         {
             let t = &self.windows[wi].tabs[ti];
@@ -5008,6 +5806,9 @@ impl App {
             self.close_glance();
         }
         if prev != tab {
+            self.hide_status(wi);
+        }
+        if prev != tab {
             // A question from the page being left waits for it; the find bar belongs to it too.
             let kind = self.windows[wi].popup.kind;
             if kind == PopupKind::Box {
@@ -5074,13 +5875,63 @@ impl App {
         self.update_esc();
     }
 
+    /// Tabs asked to close (close_tab): one whose page asks "leave site?" is shown so the
+    /// question can be answered; one that doesn't answer within 1.5 s (a busy page) is closed.
+    fn close_tick(&mut self) {
+        let ids: Vec<(u64, Instant)> = self.closing.iter().map(|(t, s)| (*t, *s)).collect();
+        for (tab, since) in ids {
+            let Some((wi, _)) = self.find(0, tab) else {
+                self.closing.remove(&tab);
+                continue;
+            };
+            let w = &self.windows[wi];
+            let asking = w.pending.iter().chain(w.pending_queue.iter()).any(|p| matches!(p, Pending::Dialog(t, ..) if *t == tab));
+            if asking {
+                if w.active != tab && !matches!(&w.pending, Some(Pending::Dialog(t, ..)) if *t == tab) {
+                    self.activate_tab(wi, tab);
+                }
+                self.closing.insert(tab, Instant::now());
+            } else if since.elapsed() > Duration::from_millis(1500) {
+                self.close_ok.insert(tab);
+                self.close_tab(wi, tab);
+            }
+        }
+        if self.closing.is_empty() {
+            unsafe {
+                let _ = KillTimer(Some(self.msg_hwnd), win::TIMER_CLOSE);
+            }
+        }
+    }
+
     fn close_tab(&mut self, wi: usize, tab: u64) {
         let Some(ti) = self.ti(wi, tab) else { return };
+        // Like other browsers, the page is asked first: a page with unsaved work (its own
+        // "leave site?" handler) shows Searchable's "Leave site?" box; any other page closes at
+        // once - the engine then reports the close (Ev::CloseRequested). A page that doesn't
+        // answer is closed anyway after a moment (see close_tick).
+        let confirmed = self.close_ok.remove(&tab) || self.quit_ok;
+        if !confirmed {
+            let t = &self.windows[wi].tabs[ti];
+            if let (Some(v), false, false) = (t.view.as_ref(), t.suspended, t.crashed) {
+                if !self.closing.contains_key(&tab) {
+                    self.closing.insert(tab, Instant::now());
+                    unsafe {
+                        let _ = v.wv.CallDevToolsProtocolMethod(w!("Page.close"), w!("{}"), None::<&ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>);
+                        SetTimer(Some(self.msg_hwnd), win::TIMER_CLOSE, 250, None);
+                    }
+                }
+                return;
+            }
+        }
+        self.closing.remove(&tab);
         if self.windows[wi].active == tab && self.windows[wi].fs.as_ref().map(|f| f.html).unwrap_or(false) {
             self.exit_fs(wi);
         }
         if self.windows[wi].tabs.len() == 1 && !self.confirm_close(wi, false) {
             return;
+        }
+        if self.windows[wi].active == tab {
+            self.hide_status(wi);
         }
         // Questions from this page go away with it.
         if self.windows[wi].pending.as_ref().map(|p| p.tab() == tab).unwrap_or(false) {
@@ -5100,7 +5951,7 @@ impl App {
         let t = self.windows[wi].tabs.remove(ti);
         if !self.windows[wi].private && t.url != NEWTAB_URL && !t.url.is_empty() {
             let closed = &mut self.windows[wi].closed;
-            closed.push((t.url.clone(), t.title.clone()));
+            closed.push((t.url.clone(), ti, t.profile.clone()));
             if closed.len() > 25 {
                 closed.remove(0);
             }
@@ -5212,8 +6063,13 @@ impl App {
             shown = favicon.clone();
         }
         let t = &mut self.windows[wi].tabs[ti];
-        if !url.is_empty() && url != "about:blank" {
-            t.url = url;
+        // Searchable's certificate warning (a blank document of its own) shows the address it
+        // is about.
+        let warned = t.cert_page.borrow().split_once(' ').map(|(_, p)| p.to_string()).filter(|p| !p.is_empty());
+        match warned {
+            Some(addr) if url == "about:blank" => t.url = addr,
+            _ if !url.is_empty() && (url != "about:blank" || t.blank_nav) => t.url = url,
+            _ => {}
         }
         t.title = title;
         t.back = back;
@@ -5237,6 +6093,10 @@ impl App {
             return;
         }
         let t = &mut self.windows[wi].tabs[ti];
+        // A failed load (its error page) or a certificate warning is not a visit.
+        if t.load_failed || !t.cert_page.borrow().is_empty() {
+            return;
+        }
         let url = t.url.clone();
         if url == t.recorded || !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file:")) {
             return;
@@ -5305,6 +6165,39 @@ impl App {
             }
             return;
         };
+        // From here on the request is Searchable's: if the new tab is closed before its page
+        // exists, the engine must not open a window of its own.
+        unsafe {
+            let _ = args.SetHandled(true);
+        }
+        // Pop-ups a page opens by itself (on load, timers, ads) are blocked, like in other
+        // browsers; ones from a click (sign-in windows, target=_blank links) open.
+        if !get_bool(|b| unsafe { args.IsUserInitiated(b) }) {
+            unsafe {
+                let _ = deferral.Complete();
+            }
+            let now = Instant::now();
+            if self.popup_toast.map(|t| now.duration_since(t) > Duration::from_secs(8)).unwrap_or(true) {
+                self.popup_toast = Some(now);
+                let host = host_of(&self.windows[wi].tabs[ti].url);
+                let from = if host.is_empty() { "this page".to_string() } else { host.trim_start_matches("www.").to_string() };
+                self.toast(&format!("Blocked a pop-up from {from}"));
+            }
+            log(&format!("pop-up blocked: {uri}"));
+            return;
+        }
+        // mailto:, tel: and app links open no tab: the page that asked passes them on (and
+        // Searchable asks before an app is opened).
+        let web = ["http://", "https://", "about:", "blob:", "data:", "file:"].iter().any(|p| uri.starts_with(p)) || uri.is_empty();
+        if !web {
+            unsafe {
+                let _ = deferral.Complete();
+            }
+            if let Some(v) = &self.windows[wi].tabs[ti].view {
+                wv::navigate(&v.wv, &uri);
+            }
+            return;
+        }
         let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         if ctrl_down {
             self.windows[wi].tabs[ti].bg_hint = Some(Instant::now());
@@ -5346,14 +6239,17 @@ impl App {
                 }
                 let idle = t.last_active.elapsed();
                 let Some(v) = t.view.clone() else { continue };
-                if self.settings.discard_minutes > 0 && idle >= discard && !busy.contains(&t.id) && !t.form_dirty {
+                let unload = self.settings.discard_minutes > 0 && idle >= discard && !busy.contains(&t.id) && !t.form_dirty;
+                // Only a page the engine agreed to put to sleep is unloaded: it refuses for pages
+                // in a call or sharing the screen, which must not be cut off.
+                if unload && t.suspended && !t.sleep_refused {
                     // Fully unload; the page reloads when the tab is opened again.
                     v.close();
                     t.view = None;
                     t.pending_url = Some(t.url.clone());
                     t.suspended = false;
                     changed = true;
-                } else if self.settings.sleep_minutes > 0 && idle >= sleep && !t.suspended {
+                } else if (unload || (self.settings.sleep_minutes > 0 && idle >= sleep)) && !t.suspended {
                     // Recently used tabs keep their rendering for instant switching; only
                     // sleeping tabs give memory back.
                     if let Ok(w19) = v.wv.cast::<ICoreWebView2_19>() {
@@ -5395,8 +6291,9 @@ impl App {
                 self.close_tab(wi, id);
             }
             Cmd::ReopenTab => {
-                if let Some((url, _)) = self.windows[wi].closed.pop() {
-                    self.open_tab(wi, &url, true, Some(cur + 1));
+                // Back where it was (as in Chrome).
+                if let Some((url, at, profile)) = self.windows[wi].closed.pop() {
+                    self.open_tab_in(wi, &url, true, Some(at), &profile);
                 }
             }
             Cmd::NextTab | Cmd::PrevTab | Cmd::TabIndex(_) | Cmd::LastTab => {
@@ -5411,6 +6308,15 @@ impl App {
                 };
                 let id = self.windows[wi].tabs[i].id;
                 self.activate_tab(wi, id);
+            }
+            Cmd::MoveTabLeft | Cmd::MoveTabRight => {
+                let to = if cmd == Cmd::MoveTabLeft { cur.checked_sub(1) } else { (cur + 1 < n).then_some(cur + 1) };
+                if let (Some(to), true) = (to, cur < n) {
+                    let t = self.windows[wi].tabs.remove(cur);
+                    self.windows[wi].tabs.insert(to, t);
+                    self.session_dirty = true;
+                    self.mark(wi);
+                }
             }
             Cmd::FocusAddress => self.focus_address(wi),
             Cmd::NewWindow | Cmd::NewPrivate => {
@@ -5432,13 +6338,17 @@ impl App {
                     self.ui_post(wi, &json!({"t": "openDownloads"}));
                 }
             }
-            Cmd::Fullscreen => {
-                if self.windows[wi].fs.is_some() {
-                    self.exit_fs(wi);
-                } else {
-                    self.enter_fs(wi, false);
-                }
-            }
+            Cmd::Fullscreen => match self.windows[wi].fs.as_ref().map(|f| f.html) {
+                // A page's own full screen (a video): the page leaves it, which ends Searchable's.
+                Some(true) => match self.active_view(wi) {
+                    Some(v) => unsafe {
+                        let _ = v.wv.ExecuteScript(w!("document.fullscreenElement&&document.exitFullscreen&&document.exitFullscreen()"), None);
+                    },
+                    None => self.exit_fs(wi),
+                },
+                Some(false) => self.exit_fs(wi),
+                None => self.enter_fs(wi, false),
+            },
             Cmd::Escape => {
                 let p = &self.windows[wi].popup;
                 if p.visible && matches!(p.kind, PopupKind::Menu | PopupKind::Context | PopupKind::Downloads | PopupKind::TabMenu(_) | PopupKind::Accounts | PopupKind::Find) {
@@ -5493,6 +6403,23 @@ impl App {
                 }
             }
             Cmd::Find => self.show_find(wi),
+            Cmd::FindNext | Cmd::FindPrev => {
+                let w = &self.windows[wi];
+                if w.popup.visible && w.popup.kind == PopupKind::Find && w.find_tab == w.active {
+                    if let Some(f) = self.active_find(wi) {
+                        unsafe {
+                            let _ = if cmd == Cmd::FindNext { f.FindNext() } else { f.FindPrevious() };
+                        }
+                    }
+                } else {
+                    self.show_find(wi);
+                }
+            }
+            Cmd::CloseWindow => {
+                if self.confirm_close(wi, false) {
+                    self.close_window(wi);
+                }
+            }
             Cmd::NextPending => self.next_pending(wi),
             Cmd::ToggleBookmarks => {
                 let on = !self.settings.bookmarks_bar;
@@ -5500,7 +6427,12 @@ impl App {
                 let p = self.settings_payload();
                 self.pages(&p);
             }
-            Cmd::Print => self.show_print(wi),
+            Cmd::Print => {
+                // Already open: what was chosen in it stays.
+                if !(self.windows[wi].popup.visible && self.windows[wi].popup.kind == PopupKind::Print) {
+                    self.show_print(wi);
+                }
+            }
             Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => {
                 if let Some(v) = self.active_view(wi) {
                     unsafe {
@@ -5614,8 +6546,25 @@ impl App {
                 match v["errorPage"].as_str() {
                     Some("retry") => {}
                     Some("proceed") => {
-                        let h = host_of(&url);
-                        CERT_ALLOW.with(|c| c.borrow_mut().insert(h));
+                        // Only from the certificate warning this tab is showing (its one-time
+                        // token), for the address it is about.
+                        let shown = self.windows[wi].tabs[ti].cert_page.borrow().clone();
+                        let (token, page) = shown.split_once(' ').unwrap_or(("", ""));
+                        if token.is_empty() || v["token"].as_str() != Some(token) || page.is_empty() {
+                            return;
+                        }
+                        let page = page.to_string();
+                        // Used once.
+                        self.windows[wi].tabs[ti].cert_page.borrow_mut().clear();
+                        // Exactly the certificate the warning was about, in this kind of window;
+                        // then the address the warning was about is loaded.
+                        let key = (self.windows[wi].private, host_of(&page));
+                        if let Some(fp) = CERT_SEEN.with(|c| c.borrow().get(&key).copied()) {
+                            CERT_ALLOW.with(|c| c.borrow_mut().insert((key.0, key.1, fp)));
+                        }
+                        let id = self.windows[wi].tabs[ti].id;
+                        self.navigate(wi, id, &page);
+                        return;
                     }
                     Some("back") => {
                         if let Some(view) = &self.windows[wi].tabs[ti].view {
@@ -5642,9 +6591,15 @@ impl App {
             }
             if let Some(u) = v["glance"].as_str() {
                 let active = self.windows[wi].active == self.windows[wi].tabs[ti].id;
-                if self.settings.glance && active && (u.starts_with("https://") || u.starts_with("http://")) {
+                if active && (u.starts_with("https://") || u.starts_with("http://")) {
                     let u = u.to_string();
-                    self.open_glance(wi, ti, &u);
+                    if self.settings.glance {
+                        self.open_glance(wi, ti, &u);
+                    } else {
+                        // Glance is off: the Alt+click is an ordinary click on the link.
+                        let id = self.windows[wi].tabs[ti].id;
+                        self.navigate(wi, id, &u);
+                    }
                 }
                 return;
             }
@@ -5682,13 +6637,15 @@ impl App {
                     .map(|b| json!({"url": b.url, "title": self.site_label_url(&b.url), "icon": self.favicon_for(&b.url)}))
                     .collect();
                 if tiles.len() < 8 && !self.windows[wi].private {
-                    for (url, title) in self.history.top_sites(16) {
+                    for (url, name) in self.history.top_sites(16) {
                         if tiles.len() >= 8 {
                             break;
                         }
-                        if !tiles.iter().any(|t| host_of(t["url"].as_str().unwrap_or("")) == host_of(&url)) {
-                            let _ = title;
-                            tiles.push(json!({"url": url, "title": self.site_label_url(&url), "icon": self.favicon_for(&url)}));
+                        let auth = crate::util::authority_of(&url);
+                        if !tiles.iter().any(|t| crate::util::authority_of(t["url"].as_str().unwrap_or("")) == auth) {
+                            // A site on its own port (a local dev server, a NAS) is named with it.
+                            let title = if auth != host_of(&url) { name } else { self.site_label_url(&url) };
+                            tiles.push(json!({"url": url, "title": title, "icon": self.favicon_for(&url)}));
                         }
                     }
                 }
@@ -5745,7 +6702,11 @@ impl App {
                 let url = v["url"].as_str().unwrap_or("");
                 let title = v["title"].as_str().unwrap_or("");
                 let new_url = resolve_input(v["newUrl"].as_str().unwrap_or(url), &self.settings.search);
-                if let Some(b) = self.bookmarks.items.iter_mut().find(|b| b.url == url) {
+                // Another bookmark already has that address: no duplicate (deleting one would
+                // delete both).
+                if new_url != url && self.bookmarks.contains(&new_url) {
+                    self.toast("That address is already bookmarked");
+                } else if let Some(b) = self.bookmarks.items.iter_mut().find(|b| b.url == url) {
                     b.title = title.to_string();
                     b.url = new_url;
                 }
@@ -5769,9 +6730,11 @@ impl App {
                         if url.is_empty() || self.bookmarks.contains(url) {
                             continue;
                         }
+                        // The file's folders are kept ("A / B"); the page maps its bookmarks bar.
+                        let folder: String = it["folder"].as_str().unwrap_or("").chars().take(300).collect();
                         self.bookmarks.items.insert(
                             0,
-                            store::Bookmark { url: url.into(), title: it["title"].as_str().unwrap_or("").into(), ts: now_ms(), folder: String::new() },
+                            store::Bookmark { url: url.into(), title: it["title"].as_str().unwrap_or("").into(), ts: now_ms(), folder },
                         );
                     }
                     self.bookmarks.save();
@@ -5996,15 +6959,12 @@ impl App {
                 blocker::configure(self.settings.adblock, &self.settings.adblock_off_sites);
                 if key == "adblock" {
                     let on = self.settings.adblock;
-                    for w in &self.windows {
-                        let views = w.tabs.iter().chain(w.spare.iter()).filter_map(|t| t.view.as_ref());
-                        for v in views {
-                            unsafe {
-                                if on {
-                                    let _ = v.wv.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-                                } else {
-                                    let _ = v.wv.RemoveWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-                                }
+                    for v in self.page_views() {
+                        unsafe {
+                            if on {
+                                let _ = v.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                            } else {
+                                let _ = v.RemoveWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
                             }
                         }
                     }
@@ -6013,15 +6973,11 @@ impl App {
             }
             "tab_site_names" => self.mark_all(),
             "passwords" | "autofill" => {
-                for w in &self.windows {
-                    for t in w.tabs.iter().chain(w.spare.iter()).chain(w.prerender.iter()) {
-                        if let Some(v) = &t.view {
-                            unsafe {
-                                if let Ok(s4) = v.wv.Settings().and_then(|s| s.cast::<ICoreWebView2Settings4>()) {
-                                    let _ = s4.SetIsPasswordAutosaveEnabled(self.settings.passwords);
-                                    let _ = s4.SetIsGeneralAutofillEnabled(self.settings.autofill);
-                                }
-                            }
+                for v in self.page_views() {
+                    unsafe {
+                        if let Ok(s4) = v.Settings().and_then(|s| s.cast::<ICoreWebView2Settings4>()) {
+                            let _ = s4.SetIsPasswordAutosaveEnabled(self.settings.passwords);
+                            let _ = s4.SetIsGeneralAutofillEnabled(self.settings.autofill);
                         }
                     }
                 }
@@ -6056,6 +7012,14 @@ impl App {
             self.history.save_if_dirty();
             store::forget_backup("history.json");
             kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0;
+            // The sites' icons and short names would still list where the user has been: only
+            // bookmarked sites keep theirs.
+            let keep: HashSet<String> = self.bookmarks.items.iter().map(|b| host_of(&b.url)).collect();
+            self.favicons.retain(|h, _| keep.contains(h));
+            self.icon_src.retain(|h, _| keep.contains(h));
+            self.favicons_dirty = true;
+            self.site_names.retain(|h, _| keep.contains(h) || keep.contains(&format!("www.{h}")));
+            store::save_site_names(&self.site_names);
         }
         if on("cookies") {
             kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0;
@@ -6081,16 +7045,87 @@ impl App {
             self.toast("Cleared");
             return;
         }
-        let profile = self.windows[wi].ui.as_ref().and_then(|v| unsafe { v.wv.cast::<ICoreWebView2_13>().ok()?.Profile().ok() });
-        if let Some(p2) = profile.and_then(|p| p.cast::<ICoreWebView2Profile2>().ok()) {
+        // Every account's data (each account is its own engine profile), plus the window's own
+        // profile (a private window's).
+        let mut targets: Vec<ICoreWebView2Profile2> = self.wv_profiles.values().filter_map(|p| p.cast::<ICoreWebView2Profile2>().ok()).collect();
+        let own = self.windows[wi].ui.as_ref().and_then(|v| unsafe { v.wv.cast::<ICoreWebView2_13>().ok()?.Profile().ok() });
+        if let Some(p2) = own.and_then(|p| p.cast::<ICoreWebView2Profile2>().ok()) {
+            if !targets.iter().any(|t| t.as_raw() == p2.as_raw()) {
+                targets.push(p2);
+            }
+        }
+        // Accounts whose data isn't open this session: cleared by a hidden page of that account,
+        // now (and remembered until done, in case Searchable closes first).
+        let unseen: Vec<String> = self.profiles.iter().map(|p| p.id.clone()).filter(|id| !self.wv_profiles.contains_key(id)).collect();
+        if !unseen.is_empty() {
+            for id in &unseen {
+                *self.pending_clear.entry(id.clone()).or_insert(0) |= kinds;
+            }
+            store::save_pending_clear(&self.pending_clear);
+            for id in unseen {
+                self.wake_profile(wi, id);
+            }
+        }
+        if targets.is_empty() {
+            self.toast("Browsing data cleared");
+            return;
+        }
+        let left = Rc::new(Cell::new(targets.len()));
+        for p2 in targets {
+            let left = left.clone();
             unsafe {
                 let _ = p2.ClearBrowsingData(
                     COREWEBVIEW2_BROWSING_DATA_KINDS(kinds),
-                    &ClearBrowsingDataCompletedHandler::create(Box::new(|_| {
-                        dispatch(Ev::ExtChanged("Browsing data cleared".into()));
+                    &ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+                        left.set(left.get().saturating_sub(1));
+                        if left.get() == 0 {
+                            dispatch(Ev::ExtChanged("Browsing data cleared".into()));
+                        }
                         Ok(())
                     })),
                 );
+            }
+        }
+    }
+
+    /// Opens an account's data with a hidden page (see `on_profile_woken`).
+    fn wake_profile(&mut self, wi: usize, id: String) {
+        if self.profile_wakers.contains_key(&id) || self.wv_profiles.contains_key(&id) {
+            return;
+        }
+        let Some(env) = self.env.clone() else { return };
+        self.profile_wakers.insert(id.clone(), None);
+        let p = id.clone();
+        if wv::create_controller(&env, self.windows[wi].hwnd, &id, false, move |c| dispatch(Ev::ProfileWoken(p, c))).is_err() {
+            self.profile_wakers.remove(&id);
+        }
+    }
+
+    fn on_profile_woken(&mut self, id: String, ctrl: Option<ICoreWebView2Controller>) {
+        let Some(ctrl) = ctrl else {
+            self.profile_wakers.remove(&id);
+            return;
+        };
+        let webview = unsafe {
+            let _ = ctrl.SetIsVisible(false);
+            let _ = ctrl.SetBounds(RECT { left: 0, top: 0, right: 1, bottom: 1 });
+            ctrl.CoreWebView2()
+        };
+        let Ok(webview) = webview else {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            self.profile_wakers.remove(&id);
+            return;
+        };
+        // Registering the account applies what waits for it (see remember_profile); the page
+        // closes when its data has been cleared.
+        let clearing = self.pending_clear.contains_key(&id) && !self.wv_profiles.contains_key(&id);
+        self.profile_wakers.insert(id.clone(), Some(Wv { ctrl, wv: webview.clone() }));
+        self.remember_profile(&webview);
+        if !clearing {
+            if let Some(Some(w)) = self.profile_wakers.remove(&id) {
+                w.close();
             }
         }
     }
@@ -6120,6 +7155,9 @@ impl App {
                 }
             }
         }
+        if let Some(g) = &self.glance {
+            win::set_glance_dark(g.hwnd, dark);
+        }
         for wi in 0..self.windows.len() {
             self.layout(wi);
         }
@@ -6146,14 +7184,19 @@ impl App {
             "strict" => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
             _ => COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED,
         };
+        // Every account's profile, and each window's own (private windows).
+        let mut profiles: Vec<ICoreWebView2Profile> = self.wv_profiles.values().filter_map(|p| p.cast::<ICoreWebView2Profile>().ok()).collect();
         for w in &self.windows {
             let Some(ui) = &w.ui else { continue };
+            if let Ok(p) = unsafe { ui.wv.cast::<ICoreWebView2_13>().and_then(|w13| w13.Profile()) } {
+                profiles.push(p);
+            }
+        }
+        for p in profiles {
             unsafe {
-                if let Ok(p) = ui.wv.cast::<ICoreWebView2_13>().and_then(|w13| w13.Profile()) {
-                    let _ = p.SetPreferredColorScheme(scheme);
-                    if let Ok(p3) = p.cast::<ICoreWebView2Profile3>() {
-                        let _ = p3.SetPreferredTrackingPreventionLevel(tracking);
-                    }
+                let _ = p.SetPreferredColorScheme(scheme);
+                if let Ok(p3) = p.cast::<ICoreWebView2Profile3>() {
+                    let _ = p3.SetPreferredTrackingPreventionLevel(tracking);
                 }
             }
         }
@@ -6408,9 +7451,22 @@ impl App {
 
     /// Switches the active tab to another account: it reloads the same page signed in as that
     /// account. New tabs in this window then use it too. No new window is opened.
+    /// Whether a page of this tab is running a download (closing the page would cancel it).
+    fn tab_downloading(&self, tab: u64) -> bool {
+        self.dl_ops.keys().any(|id| self.dl_tabs.get(id) == Some(&tab))
+    }
+
     fn switch_tab_account(&mut self, wi: usize, id: String) {
         if self.windows[wi].private || !self.profiles.iter().any(|p| p.id == id) {
             return;
+        }
+        // Switching reloads the tab in the other account, which would cancel its download.
+        if let Some(ti) = self.active_ti(wi) {
+            let t = &self.windows[wi].tabs[ti];
+            if t.profile != id && self.tab_downloading(t.id) {
+                self.toast("This tab is downloading a file - switch accounts once it has finished");
+                return;
+            }
         }
         self.windows[wi].profile = id.clone();
         if let Some(ti) = self.active_ti(wi) {
@@ -6450,9 +7506,30 @@ impl App {
         self.mark(wi);
     }
 
-    /// Opens a tab signed in as the given account.
+    /// Opens a tab signed in as the given account. Asked from a private window (its Settings
+    /// page), the tab opens in the most recent normal window, or a new one, brought to the front.
     fn open_tab_as(&mut self, wi: usize, url: &str, profile: &str) {
-        if self.windows[wi].private || !self.profiles.iter().any(|p| p.id == profile) {
+        if !self.profiles.iter().any(|p| p.id == profile) {
+            return;
+        }
+        if self.windows[wi].private {
+            match self.windows.iter().rposition(|w| !w.private) {
+                Some(n) => {
+                    self.windows[n].profile = profile.to_string();
+                    let idx = self.active_ti(n).map(|i| i + 1);
+                    self.open_tab(n, url, true, idx);
+                    let h = self.windows[n].hwnd;
+                    unsafe {
+                        if IsIconic(h).as_bool() {
+                            let _ = ShowWindow(h, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(h);
+                    }
+                }
+                None => {
+                    self.new_window(false, profile, vec![SessTab { url: url.into(), title: String::new(), ..Default::default() }], 0, None, false);
+                }
+            }
             return;
         }
         self.windows[wi].profile = profile.to_string();
@@ -6466,17 +7543,19 @@ impl App {
         let color = store::ACCOUNT_COLORS[self.profiles.len() % store::ACCOUNT_COLORS.len()].to_string();
         self.profiles.push(store::Profile { id: id.clone(), name, color, ..Default::default() });
         store::save_profiles(&self.profiles);
-        let signin = "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fwww.google.com%2F";
-        let wi = if self.windows[wi].private { self.windows.iter().rposition(|w| !w.private).unwrap_or(wi) } else { wi };
-        if self.windows[wi].private {
-            return;
-        }
-        self.open_tab_as(wi, signin, &id);
         self.pages(&json!({"t": "profiles", "profiles": self.profiles_json()}));
+        let signin = "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fwww.google.com%2F";
+        self.open_tab_as(wi, signin, &id);
     }
 
     fn remove_profile(&mut self, id: &str) {
         if id == "main" || !self.profiles.iter().any(|p| p.id == id) {
+            return;
+        }
+        // Its tabs reload in the main account, which would cancel their downloads.
+        let busy = self.windows.iter().flat_map(|w| w.tabs.iter()).any(|t| t.profile == id && self.tab_downloading(t.id));
+        if busy {
+            self.toast("A download from this account is still running - remove it once it has finished");
             return;
         }
         // Its tabs stay open and reload in the main account.
@@ -6501,8 +7580,14 @@ impl App {
             for tid in reload {
                 self.ensure_tab_view(wi, tid);
             }
-            if let Some(v) = self.windows[wi].spare.take().and_then(|t| t.view) {
-                v.close();
+            // Only a preloaded new tab of that account goes (made again shortly).
+            if self.windows[wi].spare.as_ref().map(|t| t.profile == id).unwrap_or(false) {
+                if let Some(v) = self.windows[wi].spare.take().and_then(|t| t.view) {
+                    v.close();
+                }
+                unsafe {
+                    SetTimer(Some(self.msg_hwnd), win::TIMER_SPARE, 1500, None);
+                }
             }
             self.layout(wi);
         }
@@ -6519,20 +7604,478 @@ impl App {
         self.mark_all();
     }
 
-    /// A tab dragged out of its strip and released: move it to the Searchable window under the
-    /// cursor, or give it a window of its own. The page keeps running (no reload).
-    fn drop_tab(&mut self, from: usize, tab: u64) {
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
+    // -----------------------------------------------------------------------------------------
+    // Dragging tabs (see TabDrag)
+    // -----------------------------------------------------------------------------------------
+
+    /// The mouse during a tab drag: where it is, whether its main button is still down, and
+    /// whether Esc is down.
+    fn drag_input(&self) -> (POINT, bool, bool) {
+        if cfg!(debug_assertions) {
+            if let Some((x, y, down, esc)) = FAKE_MOUSE.with(|f| f.get()) {
+                return (POINT { x, y }, down, esc);
+            }
         }
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            // The state of the physical buttons: the main one is the right one when swapped.
+            let main = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+            let down = (GetAsyncKeyState(main.0 as i32) as u16 & 0x8000) != 0;
+            let esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+            (pt, down, esc)
+        }
+    }
+
+    /// A tab of window `wi` started moving with the mouse. False if the tab isn't there.
+    fn tab_drag_begin(&mut self, wi: usize, tab: u64) -> bool {
+        let id = self.windows[wi].id;
+        if let Some(d) = &self.tab_drag {
+            if d.tab == tab && d.src == id {
+                return true;
+            }
+            // A drag whose end went unnoticed ends where it is.
+            self.tab_drag_finish();
+        }
+        let Some(index) = self.ti(wi, tab) else { return false };
+        let mut place = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe {
+            let _ = GetWindowPlacement(self.windows[wi].hwnd, &mut place);
+        }
+        let (pt, ..) = self.drag_input();
+        self.tab_drag = Some(TabDrag {
+            tab,
+            src: id,
+            src_index: index,
+            src_place: place,
+            private: self.windows[wi].private,
+            out: false,
+            host: id,
+            follows: false,
+            whole: false,
+            grab: (0.0, 0.0),
+            tab0: (10.0, 5.0),
+            last: pt,
+            was_active: None,
+            touch: false,
+        });
+        unsafe {
+            SetTimer(Some(self.msg_hwnd), win::TIMER_TAB_DRAG, 10, None);
+        }
+        true
+    }
+
+    /// The dragged tab left the strip of window `wi`: from now on Searchable follows the mouse.
+    fn tab_drag_out(&mut self, wi: usize, tab: u64, grab: (f64, f64), tab0: (f64, f64), touch: bool) {
+        if !self.tab_drag_begin(wi, tab) {
+            // The tab is gone (closed meanwhile): the toolbar stops reporting the mouse.
+            self.ui_post(wi, &json!({"t": "dragDone", "id": tab}));
+            return;
+        }
+        let Some(d) = self.tab_drag.as_mut() else { return };
+        if d.out {
+            return;
+        }
+        d.out = true;
+        d.touch = touch;
+        d.grab = (grab.0.clamp(0.0, 400.0), grab.1.clamp(0.0, 60.0));
+        d.tab0 = (tab0.0.clamp(0.0, 400.0), tab0.1.clamp(0.0, 60.0));
+        let (pt, ..) = self.drag_input();
+        self.drag_detach(pt);
+        self.tab_drag_tick();
+    }
+
+    /// Follows the mouse (the timer, and each move the toolbar reports).
+    fn tab_drag_tick(&mut self) {
+        let Some(d) = &self.tab_drag else {
+            unsafe {
+                let _ = KillTimer(Some(self.msg_hwnd), win::TIMER_TAB_DRAG);
+            }
+            return;
+        };
+        let (tab, host, out, follows, private) = (d.tab, d.host, d.out, d.follows, d.private);
+        let (pt, down, esc) = self.drag_input();
+        // A finger or pen: held until the toolbar it started in says otherwise (gone, it can't).
+        let down = if d.touch { self.wi(d.src).is_some() } else { down };
+        if esc {
+            self.tab_drag_cancel();
+            return;
+        }
+        if !down {
+            self.tab_drag_finish();
+            return;
+        }
+        // The tab, or the window holding it, went away meanwhile (closed by its page...).
+        let Some(hi) = self.wi(host).filter(|&hi| self.ti(hi, tab).is_some()) else {
+            self.tab_drag_finish();
+            return;
+        };
+        if !out {
+            // The toolbar it started in moves it.
+            return;
+        }
+        if let Some(d) = self.tab_drag.as_mut() {
+            d.last = pt;
+        }
+        if follows {
+            // Held over the strip of a window (in front there): it joins that strip.
+            let hwnd = self.windows[hi].hwnd;
+            match self.strip_at(pt, hwnd, private) {
+                Some(to) => self.drag_attach(to, pt),
+                None => {
+                    let _ = self.drag_place(pt);
+                }
+            }
+        } else if self.near_tab_strip(hi, pt) {
+            self.drag_hover(hi, pt);
+        } else {
+            self.drag_detach(pt);
+        }
+    }
+
+    /// The dragged tab gets a window that follows the mouse: the one holding it when it is its
+    /// only tab, else a new one (the size of the window it leaves).
+    fn drag_detach(&mut self, pt: POINT) {
+        let Some(d) = &self.tab_drag else { return };
+        let (tab, host, src, private) = (d.tab, d.host, d.src, d.private);
+        let Some(hi) = self.wi(host) else { return };
+        if self.ti(hi, tab).is_none() {
+            return;
+        }
+        let hwnd = self.windows[hi].hwnd;
+        if self.windows[hi].tabs.len() == 1 {
+            if win::is_maximized(hwnd) {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+            }
+            if let Some(d) = self.tab_drag.as_mut() {
+                d.follows = true;
+                d.whole = host == src;
+            }
+            let _ = self.drag_place(pt);
+            return;
+        }
+        let mut r = RECT::default();
+        unsafe {
+            let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if win::is_maximized(hwnd) && GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                r = wp.rcNormalPosition;
+            } else {
+                let _ = GetWindowRect(hwnd, &mut r);
+            }
+        }
+        let (mut w, mut h) = ((r.right - r.left).max(640), (r.bottom - r.top).max(480));
+        unsafe {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                let wa = mi.rcWork;
+                w = w.min(wa.right - wa.left);
+                h = h.min(wa.bottom - wa.top);
+            }
+        }
+        // Placed with its tab right under the mouse from the start (as the window it leaves
+        // would place it; a screen with another scale is corrected right after).
+        let (x, y) = {
+            let d = self.tab_drag.as_ref().map(|d| (d.tab0, d.grab)).unwrap_or(((10.0, 5.0), (0.0, 0.0)));
+            let s = win::dpi_scale(hwnd);
+            let gx = ((d.0.0 + d.1.0) * s).round() as i32 + win::side_frame(hwnd);
+            let gy = (4.0 * s).round() as i32 + ((d.0.1 + d.1.1) * s).round() as i32;
+            (pt.x - gx, pt.y - gy)
+        };
+        let questions = self.take_questions(hi, tab);
+        let Some(t) = self.take_tab_out(hi, tab) else {
+            for p in questions {
+                p.resolve(false, &json!({"save": false}));
+            }
+            return;
+        };
+        let profile = if t.profile.is_empty() { self.windows[hi].profile.clone() } else { t.profile.clone() };
+        // The window it leaves no longer shows it held over its strip (and shows the tab that
+        // was active there before).
+        self.ui_post(hi, &json!({"t": "dragLeave", "id": tab}));
+        self.drag_reactivate(host);
+        let new = self.open_window(private, &profile, Vec::new(), Some(t), 0, Some((x, y, w, h)), false);
+        let new_id = self.windows[new].id;
+        self.give_questions(new, questions);
+        if let Some(d) = self.tab_drag.as_mut() {
+            d.host = new_id;
+            d.follows = true;
+            d.whole = false;
+        }
+        let off = self.drag_place(pt);
+        log(&format!("tab drag: new window, placed {off:?} off"));
+        self.session_dirty = true;
+    }
+
+    /// Moves the window following the mouse so that the dragged tab stays under it (returns
+    /// how far it moved).
+    fn drag_place(&self, pt: POINT) -> (i32, i32) {
+        let Some(d) = &self.tab_drag else { return (0, 0) };
+        let Some(hi) = self.wi(d.host) else { return (0, 0) };
+        let hwnd = self.windows[hi].hwnd;
+        unsafe {
+            if win::is_maximized(hwnd) || IsIconic(hwnd).as_bool() {
+                return (0, 0);
+            }
+            let s = win::dpi_scale(hwnd);
+            let mut c = POINT { x: ((d.tab0.0 + d.grab.0) * s).round() as i32, y: win::top_strip(hwnd) + ((d.tab0.1 + d.grab.1) * s).round() as i32 };
+            let _ = ClientToScreen(hwnd, &mut c);
+            let (dx, dy) = (pt.x - c.x, pt.y - c.y);
+            if dx != 0 || dy != 0 {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let _ = SetWindowPos(hwnd, None, r.left + dx, r.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            (dx, dy)
+        }
+    }
+
+    /// The dragged tab joins the strip of window `to`, at the mouse (a window that was its own
+    /// closes).
+    fn drag_attach(&mut self, to: usize, pt: POINT) {
+        let Some(d) = &self.tab_drag else { return };
+        let (tab, host) = (d.tab, d.host);
+        let Some(hi) = self.wi(host) else { return };
+        let to_id = self.windows[to].id;
+        let was = self.windows[to].active;
+        if let Some(d) = self.tab_drag.as_mut() {
+            d.host = to_id;
+            d.follows = false;
+            d.whole = false;
+            d.was_active = Some((to_id, was));
+        }
+        self.move_tab(hi, tab, to, Some(pt));
+        // Its state says it is held there (and where).
+        if let Some(to) = self.wi(to_id) {
+            self.mark(to);
+        }
+    }
+
+    /// The dragged tab is held at `pt` over the strip of window `wi` (which shows it there).
+    fn drag_hover(&self, wi: usize, pt: POINT) {
+        let Some(d) = &self.tab_drag else { return };
+        let x = self.strip_x(wi, pt);
+        self.ui_post(wi, &json!({"t": "dragHover", "id": d.tab, "x": x, "gx": d.grab.0}));
+    }
+
+    /// A screen point as a horizontal position in a window's toolbar (CSS px).
+    fn strip_x(&self, wi: usize, pt: POINT) -> f64 {
+        let hwnd = self.windows[wi].hwnd;
+        let mut p = pt;
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut p);
+        }
+        p.x as f64 / win::dpi_scale(hwnd)
+    }
+
+    /// Whether a tab held over the strip of window `wi` is still there: up to 15 px above or
+    /// below it, within the window's width.
+    fn near_tab_strip(&self, wi: usize, pt: POINT) -> bool {
+        let w = &self.windows[wi];
+        if w.fs.is_some() {
+            return false;
+        }
+        let mut p = pt;
+        unsafe {
+            let _ = ScreenToClient(w.hwnd, &mut p);
+        }
+        let s = win::dpi_scale(w.hwnd);
+        let top = win::top_strip(w.hwnd) as f64;
+        let (x, y) = (p.x as f64, p.y as f64);
+        x >= 0.0 && x < win::client_rect(w.hwnd).right as f64 && y >= top - 15.0 * s && y < top + (TAB_ROW_H + 15.0) * s
+    }
+
+    /// The window (not `skip`, private like the dragged tab) whose tab strip is under a screen
+    /// point and in front there: a window of another program covering the spot hides it;
+    /// Searchable's menus and boxes don't.
+    fn strip_at(&self, pt: POINT, skip: HWND, private: bool) -> Option<usize> {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+        let me = std::process::id();
+        unsafe {
+            let mut h = GetTopWindow(None).unwrap_or_default();
+            let mut guard = 0;
+            while !h.is_invalid() && guard < 5000 {
+                guard += 1;
+                let next = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+                if h == skip || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                    h = next;
+                    continue;
+                }
+                let mut r = RECT::default();
+                if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+                    let _ = GetWindowRect(h, &mut r);
+                }
+                if pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom {
+                    h = next;
+                    continue;
+                }
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
+                if cloaked != 0 || (GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0) != 0 {
+                    h = next;
+                    continue;
+                }
+                if let Some(wi) = self.wi_hwnd(h) {
+                    let w = &self.windows[wi];
+                    return (w.private == private && w.fs.is_none() && self.over_tab_strip(wi, pt)).then_some(wi);
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                // (Tests moving a pretend mouse look through other programs' windows.)
+                let pretend = cfg!(debug_assertions) && FAKE_MOUSE.with(|f| f.get()).is_some();
+                if pid != me && !pretend {
+                    return None;
+                }
+                h = next;
+            }
+        }
+        None
+    }
+
+    /// The mouse button went up: the tab stays where it is now.
+    fn tab_drag_finish(&mut self) {
+        let Some(d) = self.tab_drag_stop() else { return };
+        // The toolbars showing it moving put it down (the one holding it reports where).
+        self.drag_notify(&d, "dragDone");
+        if !d.out {
+            return;
+        }
+        if let Some(hi) = self.wi(d.host) {
+            unsafe {
+                let _ = SetForegroundWindow(self.windows[hi].hwnd);
+            }
+            if self.ti(hi, d.tab).is_some() {
+                self.activate_tab(hi, d.tab);
+            }
+            self.mark(hi);
+        }
+        self.session_dirty = true;
+    }
+
+    /// Esc: the drag is undone - the tab goes back to its place in the window it came from (a
+    /// window that moved with it goes back where it was).
+    fn tab_drag_cancel(&mut self) {
+        let Some(d) = self.tab_drag_stop() else { return };
+        self.drag_notify(&d, "dragCancel");
+        if !d.out {
+            // The toolbar puts it back itself.
+            return;
+        }
+        let Some(hi) = self.wi(d.host).filter(|&hi| self.ti(hi, d.tab).is_some()) else { return };
+        match self.wi(d.src) {
+            Some(si) if si == hi => {
+                if d.whole {
+                    unsafe {
+                        let _ = SetWindowPlacement(self.windows[si].hwnd, &d.src_place);
+                    }
+                } else if let Some(from) = self.ti(si, d.tab) {
+                    let t = self.windows[si].tabs.remove(from);
+                    let to = d.src_index.min(self.windows[si].tabs.len());
+                    self.windows[si].tabs.insert(to, t);
+                }
+                self.mark(si);
+                self.activate_tab(si, d.tab);
+            }
+            Some(si) => {
+                let src_id = self.windows[si].id;
+                self.move_tab_at(hi, d.tab, si, d.src_index);
+                if let Some(si) = self.wi(src_id) {
+                    self.mark(si);
+                }
+                if let Some((w, t)) = d.was_active.filter(|&(w, _)| w == d.host) {
+                    if let Some(wi) = self.wi(w).filter(|&wi| self.ti(wi, t).is_some()) {
+                        self.activate_tab(wi, t);
+                    }
+                }
+            }
+            None => {
+                // The window it came from is gone (the tab was its only one): it gets a window
+                // where that one was.
+                if self.windows[hi].tabs.len() == 1 {
+                    unsafe {
+                        let _ = SetWindowPlacement(self.windows[hi].hwnd, &d.src_place);
+                    }
+                    self.mark(hi);
+                } else {
+                    let questions = self.take_questions(hi, d.tab);
+                    if let Some(t) = self.take_tab_out(hi, d.tab) {
+                        let profile = if t.profile.is_empty() { self.windows[hi].profile.clone() } else { t.profile.clone() };
+                        let new = self.open_window(d.private, &profile, Vec::new(), Some(t), 0, None, false);
+                        unsafe {
+                            let _ = SetWindowPlacement(self.windows[new].hwnd, &d.src_place);
+                        }
+                        self.give_questions(new, questions);
+                    } else {
+                        for p in questions {
+                            p.resolve(false, &json!({"save": false}));
+                        }
+                    }
+                }
+            }
+        }
+        self.session_dirty = true;
+    }
+
+    /// The tab held over window `win`'s strip left it: the tab active there before is again.
+    fn drag_reactivate(&mut self, win: u64) {
+        let Some((w, t)) = self.tab_drag.as_mut().and_then(|d| d.was_active.take()) else { return };
+        if w != win {
+            return;
+        }
+        if let Some(wi) = self.wi(w).filter(|&wi| self.ti(wi, t).is_some()) {
+            self.activate_tab(wi, t);
+        }
+    }
+
+    /// Ends the drag without moving anything.
+    fn tab_drag_stop(&mut self) -> Option<TabDrag> {
+        unsafe {
+            let _ = KillTimer(Some(self.msg_hwnd), win::TIMER_TAB_DRAG);
+        }
+        self.tab_drag.take()
+    }
+
+    /// Tells the toolbars involved in a drag (where it started, where the tab is) that it ended.
+    fn drag_notify(&self, d: &TabDrag, what: &str) {
+        let msg = json!({"t": what, "id": d.tab});
+        let ids = if d.host == d.src { vec![d.src] } else { vec![d.src, d.host] };
+        for id in ids {
+            if let Some(wi) = self.wi(id) {
+                self.ui_post(wi, &msg);
+            }
+        }
+    }
+
+    fn drop_tab_at(&mut self, from: usize, tab: u64, pt: POINT) {
         let target_hwnd = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
-        let target = self.windows.iter().position(|w| w.hwnd == target_hwnd);
+        // Like other browsers: dropped on another (same kind of) window's tab strip, the tab
+        // joins it; anywhere else - its own window's page included - it gets a window of its own.
+        let private = self.windows[from].private;
+        let target = self
+            .windows
+            .iter()
+            .position(|w| w.hwnd == target_hwnd)
+            .filter(|&to| to != from && self.windows[to].private == private && self.over_tab_strip(to, pt));
         match target {
-            Some(to) if to == from => {}
-            Some(to) => self.move_tab(from, tab, to),
+            Some(to) => self.move_tab(from, tab, to, Some(pt)),
             None => self.detach_tab(from, tab, pt),
         }
+    }
+
+    /// Whether a screen point is over a window's tab strip (its top row).
+    fn over_tab_strip(&self, wi: usize, pt: POINT) -> bool {
+        let w = &self.windows[wi];
+        if w.fs.is_some() {
+            return false;
+        }
+        let mut p = pt;
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(w.hwnd, &mut p);
+        }
+        let scale = win::dpi_scale(w.hwnd);
+        let bottom = win::top_strip(w.hwnd) + (TAB_ROW_H * scale).round() as i32;
+        p.x >= 0 && p.x < win::client_rect(w.hwnd).right && p.y >= 0 && p.y < bottom
     }
 
     fn take_tab_out(&mut self, wi: usize, tab: u64) -> Option<Tab> {
@@ -6558,12 +8101,100 @@ impl App {
         Some(t)
     }
 
-    fn move_tab(&mut self, from: usize, tab: u64, to: usize) {
-        if self.windows[from].private != self.windows[to].private {
+    /// A page that navigates away no longer needs the permissions it asked for: those requests
+    /// are refused without saving an answer (else Allow/Block would be stored for a request
+    /// that no longer exists, naming the old site).
+    fn drop_page_permissions(&mut self, wi: usize, tab: u64) {
+        let nosave = json!({"save": false});
+        if matches!(&self.windows[wi].pending, Some(Pending::Permission(t, ..)) if *t == tab) {
+            if let Some(p) = self.windows[wi].pending.take() {
+                p.resolve(false, &nosave);
+            }
+            self.hide_popup(wi);
+        }
+        let mut i = 0;
+        while i < self.windows[wi].pending_queue.len() {
+            if matches!(&self.windows[wi].pending_queue[i], Pending::Permission(t, ..) if *t == tab) {
+                if let Some(p) = self.windows[wi].pending_queue.remove(i) {
+                    p.resolve(false, &nosave);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.next_pending(wi);
+    }
+
+    /// A tab moving to another window takes its page's waiting questions along (left behind,
+    /// its page would stay frozen with no box, and be answered "no" later). They are taken out
+    /// unanswered before the tab leaves: the box going away, or the tab no longer being in the
+    /// window, would answer them "no".
+    fn take_questions(&mut self, wi: usize, tab: u64) -> Vec<Pending> {
+        let mut out = Vec::new();
+        let shown = self.windows[wi].pending.as_ref().map(|p| p.tab() == tab).unwrap_or(false);
+        if shown {
+            out.extend(self.windows[wi].pending.take());
+        }
+        let mut i = 0;
+        while i < self.windows[wi].pending_queue.len() {
+            if self.windows[wi].pending_queue[i].tab() == tab {
+                out.extend(self.windows[wi].pending_queue.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if shown {
+            // Nothing left to answer: the box just goes (and the next question shows).
+            self.hide_popup(wi);
+        }
+        out
+    }
+
+    /// The questions of a tab that moved, asked in its new window.
+    fn give_questions(&mut self, wi: usize, questions: Vec<Pending>) {
+        if questions.is_empty() {
+            return;
+        }
+        self.windows[wi].pending_queue.extend(questions);
+        self.next_pending(wi);
+    }
+
+    /// Moves a tab into another window: at the place it was dropped on that window's tab strip
+    /// (`at`, a screen point), else at the end.
+    fn move_tab(&mut self, from: usize, tab: u64, to: usize, at: Option<POINT>) {
+        // The strip's tabs are up to 210 px (+3 px apart) from about 10 px in, narrower when
+        // the strip is full (the right ~230 px hold the + and window buttons).
+        let n = self.windows[to].tabs.len();
+        let index = at
+            .map(|pt| {
+                let target = self.windows[to].hwnd;
+                let mut p = pt;
+                unsafe {
+                    let _ = ScreenToClient(target, &mut p);
+                }
+                let scale = win::dpi_scale(target);
+                let width = win::client_rect(target).right as f64 / scale;
+                let tab_w = (213.0f64).min(((width - 240.0) / (n + 1) as f64).max(43.0));
+                let x = p.x as f64 / scale - 10.0;
+                (x / tab_w).floor().clamp(0.0, n as f64) as usize
+            })
+            .unwrap_or(n);
+        self.move_tab_at(from, tab, to, index);
+    }
+
+    /// Moves a tab into another window, at `index` in its strip.
+    fn move_tab_at(&mut self, from: usize, tab: u64, to: usize, index: usize) {
+        if from == to || self.windows[from].private != self.windows[to].private {
             return;
         }
         let (from_id, to_id) = (self.windows[from].id, self.windows[to].id);
-        let Some(t) = self.take_tab_out(from, tab) else { return };
+        let questions = self.take_questions(from, tab);
+        let Some(t) = self.take_tab_out(from, tab) else {
+            for p in questions {
+                p.resolve(false, &json!({"save": false}));
+            }
+            return;
+        };
         let Some(to) = self.wi(to_id) else { return };
         let target = self.windows[to].hwnd;
         if let Some(v) = &t.view {
@@ -6571,12 +8202,15 @@ impl App {
                 let _ = v.ctrl.SetParentWindow(target);
             }
         }
-        self.windows[to].tabs.push(t);
-        self.activate_tab(to, tab);
-        self.layout(to);
+        let n = self.windows[to].tabs.len();
+        self.windows[to].tabs.insert(index.min(n), t);
+        // In front first, so the moved page can take the keyboard focus.
         unsafe {
             let _ = SetForegroundWindow(target);
         }
+        self.activate_tab(to, tab);
+        self.layout(to);
+        self.give_questions(to, questions);
         if let Some(from) = self.wi(from_id) {
             if self.windows[from].tabs.is_empty() {
                 self.close_window(from);
@@ -6586,10 +8220,20 @@ impl App {
     }
 
     fn detach_tab(&mut self, from: usize, tab: u64, pt: POINT) {
+        // The tab may have closed while it was being dragged.
+        if self.ti(from, tab).is_none() {
+            return;
+        }
         let src = self.windows[from].hwnd;
+        // The new window gets the source window's normal (not maximized) size.
         let mut r = RECT::default();
         unsafe {
-            let _ = GetWindowRect(src, &mut r);
+            let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if win::is_maximized(src) && GetWindowPlacement(src, &mut wp).is_ok() {
+                r = wp.rcNormalPosition;
+            } else {
+                let _ = GetWindowRect(src, &mut r);
+            }
         }
         if self.windows[from].tabs.len() <= 1 {
             // The only tab: just move its window to where it was dropped.
@@ -6601,10 +8245,30 @@ impl App {
             return;
         }
         let private = self.windows[from].private;
-        let Some(t) = self.take_tab_out(from, tab) else { return };
+        let questions = self.take_questions(from, tab);
+        let Some(t) = self.take_tab_out(from, tab) else {
+            for p in questions {
+                p.resolve(false, &json!({"save": false}));
+            }
+            return;
+        };
         let profile = if t.profile.is_empty() { self.windows[from].profile.clone() } else { t.profile.clone() };
         let (w, h) = ((r.right - r.left).max(640), (r.bottom - r.top).max(480));
-        self.open_window(private, &profile, Vec::new(), Some(t), 0, Some((pt.x - 160, pt.y - 16, w, h)), false);
+        // Its tab under the cursor, the whole window on the screen it was dropped on.
+        let (mut x, mut y, mut w, mut h) = (pt.x - 160, pt.y - 16, w, h);
+        unsafe {
+            use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                let wa = mi.rcWork;
+                w = w.min(wa.right - wa.left);
+                h = h.min(wa.bottom - wa.top);
+                x = x.clamp(wa.left, wa.right - w);
+                y = y.clamp(wa.top, wa.bottom - h);
+            }
+        }
+        let new = self.open_window(private, &profile, Vec::new(), Some(t), 0, Some((x, y, w, h)), false);
+        self.give_questions(new, questions);
         self.session_dirty = true;
     }
 
@@ -6621,6 +8285,30 @@ impl App {
         }
         let Ok(p7) = prof.cast::<ICoreWebView2Profile7>() else { return };
         self.wv_profiles.insert(name.clone(), p7.clone());
+        // Browsing data the user cleared while this account wasn't open.
+        if let Some(kinds) = self.pending_clear.remove(&name) {
+            store::save_pending_clear(&self.pending_clear);
+            let n = name.clone();
+            let done = move || dispatch(Ev::ProfileCleared(n.clone()));
+            match prof.cast::<ICoreWebView2Profile2>() {
+                Ok(p2) => unsafe {
+                    let d = done.clone();
+                    let r = p2.ClearBrowsingData(
+                        COREWEBVIEW2_BROWSING_DATA_KINDS(kinds),
+                        &ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+                            d();
+                            Ok(())
+                        })),
+                    );
+                    if r.is_err() {
+                        done();
+                    }
+                },
+                Err(_) => done(),
+            }
+        }
+        // A newly seen account gets the chosen site theme and tracking prevention too.
+        self.apply_profile_theme();
         if custom_data_dir() {
             // Test instances (separate data folder) keep their downloads to themselves.
             let dir = data_dir().join("Downloads");
@@ -6645,14 +8333,35 @@ impl App {
             }
             return;
         }
+        // Extensions removed while this account wasn't open are removed here too.
+        let installed: HashSet<String> = self.ext_registry.keys().cloned().collect();
+        unsafe {
+            let _ = p7.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |_, list| {
+                let Some(list) = list else { return Ok(()) };
+                let mut n = 0u32;
+                let _ = list.Count(&mut n);
+                for i in 0..n {
+                    let Ok(e) = list.GetValueAtIndex(i) else { continue };
+                    let id = get_str(|p| e.Id(p));
+                    if !EXT_COMPONENTS.contains(&id.as_str()) && !installed.contains(&id) {
+                        let _ = e.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(()))));
+                    }
+                }
+                Ok(())
+            })));
+        }
+        // The others are added (again: that also reloads them) and switched on or off as they
+        // are in the main account.
         for (id, path) in &self.ext_registry {
             let enabled = self.exts.iter().find(|(_, e)| &e.id == id).map(|(_, e)| e.enabled).unwrap_or(true);
             unsafe {
                 let _ = p7.AddBrowserExtension(
                     &HSTRING::from(path.as_str()),
                     &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |_, e| {
-                        if let (false, Some(e)) = (enabled, e) {
-                            let _ = e.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(()))));
+                        if let Some(e) = e {
+                            if get_bool(|b| e.IsEnabled(b)) != enabled {
+                                let _ = e.Enable(enabled, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(()))));
+                            }
                         }
                         Ok(())
                     })),
@@ -6827,9 +8536,7 @@ impl App {
             for i in 0..n {
                 let Ok(e) = list.GetValueAtIndex(i) else { continue };
                 let id = get_str(|p| e.Id(p));
-                // Built-in parts of the engine (PDF viewer, clipboard helper): not user extensions.
-                const COMPONENTS: &[&str] = &["mhjfbmdgcfjbbpaeojofohoefgiehjai", "dgiklkfkllikcanfonkcabmbdfmgleag"];
-                if COMPONENTS.contains(&id.as_str()) {
+                if EXT_COMPONENTS.contains(&id.as_str()) {
                     continue;
                 }
                 let name = get_str(|p| e.Name(p));
@@ -6865,7 +8572,7 @@ impl App {
             self.toast(&msg);
             return;
         }
-        if self.ext_queue.iter().any(|(q, _)| *q == id) {
+        if self.ext_queue.iter().any(|(q, _)| *q == id) || self.ext_current.as_deref() == Some(id.as_str()) {
             self.toast("Already downloading this extension");
             return;
         }
@@ -6875,7 +8582,9 @@ impl App {
     /// Installs extensions one after another (downloads run in the background).
     fn queue_extensions(&mut self, list: Vec<(String, &'static str)>) {
         for (id, store) in list {
-            let have = self.exts.iter().any(|(_, e)| e.id == id) || self.ext_queue.iter().any(|(q, _)| *q == id);
+            let have = self.exts.iter().any(|(_, e)| e.id == id)
+                || self.ext_queue.iter().any(|(q, _)| *q == id)
+                || self.ext_current.as_deref() == Some(id.as_str());
             if !have {
                 self.ext_queue.push_back((id, store));
                 self.ext_queue_total += 1;
@@ -6894,6 +8603,7 @@ impl App {
             return;
         };
         self.ext_installing = true;
+        self.ext_current = Some(id.clone());
         let total = self.ext_queue_total;
         let left = self.ext_queue.len() + 1;
         self.pages(&json!({"t": "extProgress", "left": left, "total": total}));
@@ -6906,7 +8616,11 @@ impl App {
     fn add_extension(&mut self, path: PathBuf) {
         let Some(p7) = self.main_profile7() else {
             self.ext_installing = false;
+            self.ext_current = None;
             self.toast("Open a normal (non-private) window to add extensions");
+            // The rest of the queue can't install either now: it is dropped, not left stuck.
+            self.ext_queue.clear();
+            self.next_ext();
             return;
         };
         self.ext_installing = true;
@@ -6926,7 +8640,9 @@ impl App {
             );
             if let Err(e) = r {
                 self.ext_installing = false;
+                self.ext_current = None;
                 self.toast(&format!("Could not add extension: {}", e.message()));
+                self.next_ext();
             }
         }
     }
@@ -6953,7 +8669,7 @@ impl App {
         let hwnd = win::create_popup(owner, true);
         win::apply_dwm_theme(hwnd, is_dark());
         let id = self.windows[wi].id;
-        self.windows[wi].ext_popup = Some(ExtPopup { hwnd, view: None });
+        self.windows[wi].ext_popup = Some(ExtPopup { hwnd, view: None, size: None, dialog: false });
         // Same profile as the page it acts on, so the extension instance sees that tab.
         let profile = match self.active_ti(wi).map(|ti| self.windows[wi].tabs[ti].profile.clone()) {
             Some(p) if !p.is_empty() && !self.windows[wi].private => p,
@@ -6990,7 +8706,7 @@ impl App {
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
                     if let Some(s) = sender {
                         let _ = s.ExecuteScript(
-                            w!("(()=>{const d=document.documentElement,b=document.body||d;return [Math.max(d.scrollWidth,b.scrollWidth),Math.max(d.scrollHeight,b.scrollHeight)]})()"),
+                            &HSTRING::from(format!("(()=>{{{EXT_POPUP_MEASURE}return m();}})()")),
                             &ExecuteScriptCompletedHandler::create(Box::new(move |_, r| {
                                 dispatch(Ev::ExtPopupSize(win, r));
                                 Ok(())
@@ -7008,15 +8724,57 @@ impl App {
                 })),
                 &mut tok,
             );
-            let _ = ctrl.SetBounds(RECT { left: 0, top: 0, right: 10, bottom: 10 });
+            // The popup's size as its content changes (see EXT_POPUP_SIZE_JS).
+            let _ = webview.add_WebMessageReceived(
+                &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(a) = args {
+                        if get_str(|p| a.Source(p)).starts_with("chrome-extension://") {
+                            let v: Value = serde_json::from_str(&get_str(|p| a.WebMessageAsJson(p))).unwrap_or(Value::Null);
+                            if let Some(size) = v["sbSize"].as_array() {
+                                dispatch(Ev::ExtPopupSize(win, Value::Array(size.clone()).to_string()));
+                            } else if let Some(open) = v["sbDialog"].as_bool() {
+                                dispatch(Ev::ExtPopupDialog(win, open));
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+            // Laid out at the widest popup size and the lowest (800 x 25), so heights given as
+            // a share of the window ("100%", "100vh") don't count; the window stays hidden
+            // until it has its size.
+            let scale = win::dpi_scale(self.windows[wi].hwnd);
+            let _ = ctrl.SetBounds(RECT { left: 0, top: 0, right: (800.0 * scale) as i32, bottom: (25.0 * scale).ceil() as i32 });
             let _ = ctrl.SetIsVisible(true);
+            // Links and window.open become tabs (else the engine opens a bare window).
+            let _ = webview.add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(a) = args {
+                        let _ = a.SetHandled(true);
+                        let uri = get_str(|p| a.Uri(p));
+                        if !uri.is_empty() {
+                            dispatch(Ev::ExtPopupOpen(win, uri));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
         }
         // Tell the popup which page it is acting on (see ext::TABS_SHIM), then load it.
         let (hurl, htitle) = self.active_ti(wi).map(|ti| {
             let t = &self.windows[wi].tabs[ti];
             (t.url.clone(), t.title.clone())
         }).unwrap_or_default();
-        let script = format!("globalThis.__sbActiveHint={};\n{}", json!({"url": hurl, "title": htitle}), ext::TABS_SHIM);
+        // The page's address and title go only to the extension's own documents (not to web
+        // pages framed in the popup).
+        let script = format!(
+            "if(location.protocol==='chrome-extension:'){{globalThis.__sbActiveHint={};}}\n{}\n{}",
+            json!({"url": hurl, "title": htitle}),
+            ext::TABS_SHIM,
+            EXT_POPUP_SIZE_JS
+        );
         let (nav, nav_url) = (webview.clone(), url.clone());
         unsafe {
             let r = webview.AddScriptToExecuteOnDocumentCreated(
@@ -7038,18 +8796,53 @@ impl App {
     fn on_ext_popup_size(&mut self, win: u64, s: String) {
         let Some(wi) = self.wi(win) else { return };
         let dims: Vec<f64> = serde_json::from_str(&s).unwrap_or_else(|_| vec![360.0, 480.0]);
+        let num = |i: usize, d: f64| dims.get(i).copied().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(d);
+        let size = (num(0, 360.0), num(1, 480.0));
+        let Some(p) = &mut self.windows[wi].ext_popup else { return };
+        if p.view.is_none() {
+            return;
+        }
+        p.size = Some(size);
+        log(&format!("extension popup size {}x{} (reported {s})", size.0, size.1));
+        self.place_ext_popup(wi);
+    }
+
+    /// Sizes and places a window's extension popup (showing it the first time).
+    fn place_ext_popup(&mut self, wi: usize) {
         let scale = win::dpi_scale(self.windows[wi].hwnd);
-        let wcss = dims.first().copied().unwrap_or(360.0).clamp(80.0, 800.0);
-        let hcss = dims.get(1).copied().unwrap_or(480.0).clamp(40.0, 600.0);
-        let (w, h) = ((wcss * scale) as i32, (hcss * scale) as i32);
         let (ax, ay) = self.windows[wi].ext_anchor;
         let Some(p) = &self.windows[wi].ext_popup else { return };
         let Some(view) = &p.view else { return };
+        let Some((mut wcss, mut hcss)) = p.size else { return };
+        if p.dialog {
+            // Room for the engine's own alert/confirm/prompt box.
+            wcss = wcss.max(480.0);
+            hcss = hcss.max(280.0);
+        }
+        // Chrome's limits for extension popups.
+        let wcss = wcss.clamp(25.0, 800.0);
+        let hcss = hcss.clamp(25.0, 600.0);
+        let (mut w, mut h) = ((wcss * scale).ceil() as i32, (hcss * scale).ceil() as i32);
         unsafe {
-            let _ = SetWindowPos(p.hwnd, Some(HWND_TOP), ax - w, ay, w, h, SWP_SHOWWINDOW);
-            let _ = SetForegroundWindow(p.hwnd);
+            // Right-aligned under its button, kept on the screen.
+            let (mut x, mut y) = (ax - w, ay);
+            let mon = MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcWork;
+                w = w.min(r.right - r.left);
+                h = h.min(r.bottom - r.top);
+                x = x.min(r.right - w).max(r.left);
+                y = y.min(r.bottom - h).max(r.top);
+            }
+            let first = !IsWindowVisible(p.hwnd).as_bool();
+            let _ = SetWindowPos(p.hwnd, Some(HWND_TOP), x, y, w, h, SWP_SHOWWINDOW);
             let _ = view.ctrl.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h });
-            let _ = view.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            let _ = view.ctrl.NotifyParentWindowPositionChanged();
+            if first {
+                let _ = SetForegroundWindow(p.hwnd);
+                let _ = view.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
         }
     }
 
@@ -7086,6 +8879,7 @@ impl App {
                     Ok(path) => self.add_extension(path),
                     Err(e) => {
                         self.ext_installing = false;
+                        self.ext_current = None;
                         self.toast(&e);
                         self.next_ext();
                     }
@@ -7165,7 +8959,8 @@ impl App {
 
     fn on_remote(&mut self, args: Vec<String>) {
         // Graceful shutdown requested by another process (e.g. an updater): saves every window.
-        if args.iter().any(|a| a == "--quit") {
+        // Only as the whole command line (never as part of an address handed over).
+        if args.len() == 1 && args[0] == "--quit" {
             self.quit();
             return;
         }
@@ -7221,7 +9016,8 @@ impl App {
             }
             if let Some(path) = args.iter().find_map(|a| a.strip_prefix("--pdf=")) {
                 if let Some(wi) = self.windows.len().checked_sub(1) {
-                    self.print_now(wi, &json!({"backgrounds": true}), Some(PathBuf::from(path)));
+                    let tab = self.windows[wi].active;
+                    self.print_now(tab, &json!({"backgrounds": true}), Some(PathBuf::from(path)));
                 }
                 return;
             }
@@ -7241,13 +9037,34 @@ impl App {
                 self.add_extension(PathBuf::from(path));
                 return;
             }
+            if let Some(j) = args.iter().find_map(|a| a.strip_prefix("--fakemouse=")) {
+                // x,y,down[,esc]: the mouse a tab drag reads (tests; "off" for the real one).
+                let p: Vec<i32> = j.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                let fake = (p.len() >= 3).then(|| (p[0], p[1], p[2] != 0, p.get(3).copied().unwrap_or(0) != 0));
+                FAKE_MOUSE.with(|f| f.set(fake));
+                if self.tab_drag.is_some() {
+                    self.tab_drag_tick();
+                }
+                return;
+            }
+            if let Some(j) = args.iter().find_map(|a| a.strip_prefix("--drop=")) {
+                // {'tab':id,'x':screenX,'y':screenY}: a tab dragged out and released there.
+                if let Ok(v) = serde_json::from_str::<Value>(&j.replace('\'', "\"")) {
+                    let tab = v["tab"].as_u64().unwrap_or(0);
+                    let pt = POINT { x: v["x"].as_i64().unwrap_or(0) as i32, y: v["y"].as_i64().unwrap_or(0) as i32 };
+                    if let Some((from, _)) = self.find(0, tab) {
+                        self.drop_tab_at(from, tab, pt);
+                    }
+                }
+                return;
+            }
             if let Some(j) = args.iter().find_map(|a| a.strip_prefix("--move=")) {
                 // {'tab':id,'to':windowId|0}: move a tab to another window, or (0) into a new one.
                 if let Ok(v) = serde_json::from_str::<Value>(&j.replace('\'', "\"")) {
                     let (tab, to) = (v["tab"].as_u64().unwrap_or(0), v["to"].as_u64().unwrap_or(0));
                     if let Some((from, _)) = self.find(0, tab) {
                         match self.wi(to) {
-                            Some(t) if t != from => self.move_tab(from, tab, t),
+                            Some(t) if t != from => self.move_tab(from, tab, t, None),
                             _ => self.detach_tab(from, tab, POINT { x: 300, y: 200 }),
                         }
                     }
@@ -7259,10 +9076,19 @@ impl App {
                     .windows
                     .iter()
                     .map(|w| {
+                        let mut r = RECT::default();
+                        let mut c = POINT::default();
+                        unsafe {
+                            let _ = GetWindowRect(w.hwnd, &mut r);
+                            let _ = ClientToScreen(w.hwnd, &mut c);
+                        }
                         json!({
                             "id": w.id, "profile": w.profile, "private": w.private, "active": w.active, "hwnd": w.hwnd.0 as isize,
+                            "client": [c.x, c.y], "scale": win::dpi_scale(w.hwnd), "strip": win::top_strip(w.hwnd),
+                            "visible": unsafe { IsWindowVisible(w.hwnd).as_bool() },
                             "popup": format!("{:?}", w.popup.kind), "popupVisible": w.popup.visible,
                             "fs": w.fs.is_some(), "max": win::is_maximized(w.hwnd),
+                            "rect": [r.left, r.top, r.right, r.bottom],
                             "spare": w.spare.as_ref().map(|t| t.view.is_some()),
                             "prerender": w.prerender.as_ref().map(|t| t.url.clone()),
                             "closed": w.closed.len(),
@@ -7280,6 +9106,19 @@ impl App {
                     "extQueue": self.ext_queue.len(), "extInstalling": self.ext_installing, "dark": is_dark(),
                     "downloads": self.download_json(true),
                     "glance": self.glance.as_ref().map(|g| json!({"url": g.tab.url, "view": g.tab.view.is_some()})),
+                    "find": self.windows.last().and_then(|w| self.find_of(w.active)).map(|f| {
+                        let (mut n, mut i) = (0i32, 0i32);
+                        unsafe {
+                            let _ = f.MatchCount(&mut n);
+                            let _ = f.ActiveMatchIndex(&mut i);
+                        }
+                        json!({"n": n, "i": i})
+                    }),
+                    "drag": self.tab_drag.as_ref().map(|d| json!({
+                        "tab": d.tab, "src": d.src, "srcIndex": d.src_index, "host": d.host, "out": d.out, "follows": d.follows, "whole": d.whole,
+                    })),
+                    "popupKind": self.windows.last().map(|w| format!("{:?}", w.popup.kind)),
+                    "popupVisible": self.windows.last().map(|w| w.popup.visible),
                     "engineDownloadDialog": self.windows.iter().flat_map(|w| w.tabs.iter()).filter_map(|t| t.view.as_ref())
                         .filter_map(|v| v.wv.cast::<ICoreWebView2_9>().ok())
                         .any(|w9| get_bool(|b| unsafe { w9.IsDefaultDownloadDialogOpen(b) })),
@@ -7287,10 +9126,77 @@ impl App {
                 let _ = std::fs::write(path, serde_json::to_vec_pretty(&dump).unwrap_or_default());
                 return;
             }
+            if let Some(spec) = args.iter().find_map(|a| a.strip_prefix("--uievalw=")) {
+                // windowId|output-file|js: script in that window's toolbar, its result saved.
+                let parts: Vec<&str> = spec.splitn(3, '|').collect();
+                if let [id, out, js] = parts[..] {
+                    if let Some(ui) = id.trim().parse().ok().and_then(|id| self.wi(id)).and_then(|wi| self.windows[wi].ui.clone()) {
+                        let out = out.to_string();
+                        unsafe {
+                            let _ = ui.wv.ExecuteScript(
+                                &HSTRING::from(js),
+                                &ExecuteScriptCompletedHandler::create(Box::new(move |_, r| {
+                                    if !out.is_empty() {
+                                        let _ = std::fs::write(&out, r);
+                                    }
+                                    Ok(())
+                                })),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
             if let Some(js) = args.iter().find_map(|a| a.strip_prefix("--uieval=")) {
                 if let Some(ui) = self.windows.last().and_then(|w| w.ui.clone()) {
                     unsafe {
                         let _ = ui.wv.ExecuteScript(&HSTRING::from(js), None);
+                    }
+                }
+                return;
+            }
+            if let Some(spec) = args.iter().find_map(|a| a.strip_prefix("--key=")) {
+                // vk[,ctrl,shift,alt]: a shortcut as the toolbar and boxes map it.
+                let p: Vec<u32> = spec.split(',').map(|s| s.trim().parse().unwrap_or(0)).collect();
+                let get = |i: usize| p.get(i).copied().unwrap_or(0) != 0;
+                if let Some(wi) = self.windows.len().checked_sub(1) {
+                    let id = self.windows[wi].id;
+                    if let Some(cmd) = accel_cmd(id, p.first().copied().unwrap_or(0), get(1), get(2), get(3), true) {
+                        self.run_cmd(wi, cmd);
+                    }
+                }
+                return;
+            }
+            if let Some(spec) = args.iter().find_map(|a| a.strip_prefix("--extpop=")) {
+                // js|output-file: runs a script in the extension popup; writes its result and
+                // the popup window's rectangle (or "none").
+                let (js, out) = spec.rsplit_once('|').unwrap_or((spec, ""));
+                let out = out.to_string();
+                match self.windows.iter().find_map(|w| w.ext_popup.as_ref()) {
+                    Some(p) => {
+                        let mut r = RECT::default();
+                        let vis = unsafe {
+                            let _ = GetWindowRect(p.hwnd, &mut r);
+                            IsWindowVisible(p.hwnd).as_bool()
+                        };
+                        let head = format!("visible={vis} rect={},{},{},{}\n", r.left, r.top, r.right - r.left, r.bottom - r.top);
+                        match &p.view {
+                            Some(v) => unsafe {
+                                let _ = v.wv.ExecuteScript(
+                                    &HSTRING::from(js),
+                                    &ExecuteScriptCompletedHandler::create(Box::new(move |_, res| {
+                                        let _ = std::fs::write(&out, format!("{head}{res}"));
+                                        Ok(())
+                                    })),
+                                );
+                            },
+                            None => {
+                                let _ = std::fs::write(&out, format!("{head}noview"));
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = std::fs::write(&out, "none");
                     }
                 }
                 return;
@@ -7348,10 +9254,18 @@ fn error_page_script(st: COREWEBVIEW2_WEB_ERROR_STATUS, url: &str) -> Option<Str
 
 /// The error page itself (see [`error_page_script`]).
 fn error_page_html(st: COREWEBVIEW2_WEB_ERROR_STATUS, url: &str) -> Option<String> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let file = url.get(..5).map(|s| s.eq_ignore_ascii_case("file:")).unwrap_or(false);
+    if !(url.starts_with("http://") || url.starts_with("https://") || file) {
         return None;
     }
-    let host = host_of(url);
+    // A local file (a moved or deleted one, from a bookmark or history): named by its file name.
+    let file_name = file.then(|| {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let name = crate::util::url_decode(last);
+        if name.is_empty() { "This file".to_string() } else { name }
+    });
+    let host = file_name.clone().unwrap_or_else(|| host_of(url));
     let host = host.trim_start_matches("www.");
     let cert = matches!(
         st,
@@ -7365,6 +9279,11 @@ fn error_page_html(st: COREWEBVIEW2_WEB_ERROR_STATUS, url: &str) -> Option<Strin
         COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
         | COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED
         | COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED => return None,
+        _ if file => (
+            "This file can\u{2019}t be opened".to_string(),
+            format!("{host} may have been moved, renamed or deleted."),
+            "FILE_NOT_FOUND",
+        ),
         COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => (
             "This site can\u{2019}t be found".to_string(),
             format!("The address of {host} couldn\u{2019}t be found. Check it for typos, or search for the site instead."),
@@ -7419,10 +9338,11 @@ const b=id=>document.getElementById(id);if(b('retry'))b('retry').onclick=()=>sen
         host_e = esc(host),
         title_e = esc(&title),
         text_e = esc(&text),
-        icon = if cert { "LOCKICON" } else { "GLOBEICON" },
+        icon = if cert { "LOCKICON" } else if file { "FILEICON" } else { "GLOBEICON" },
         css = "html{background:#f6f6f6;color:#1d1d1f}@media (prefers-color-scheme:dark){html{background:#141414;color:#f2f2f2}button{background:#2a2a2a!important;color:#f2f2f2!important}button.p{background:#f2f2f2!important;color:#141414!important}.c,.t{color:#a1a1a6!important}.ic{background:#232323!important}}body{margin:0;font:15px/1.55 \"Segoe UI Variable Text\",\"Segoe UI\",system-ui,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center}main{max-width:520px;padding:32px}.ic{width:56px;height:56px;border-radius:18px;background:#e9e9eb;display:flex;align-items:center;justify-content:center;margin-bottom:22px}h1{font-size:26px;font-weight:650;margin:0 0 10px;letter-spacing:-.01em}.t{color:#6e6e73;margin:0 0 6px}.c{color:#8e8e93;font-size:12px;letter-spacing:.04em;margin:0 0 26px}.b{display:flex;gap:10px;flex-wrap:wrap}button{font:inherit;font-size:14px;font-weight:600;height:38px;padding:0 18px;border-radius:999px;border:none;background:#e9e9eb;color:#1d1d1f;cursor:pointer}button.p{background:#1d1d1f;color:#fff}button:active{transform:scale(.97)}",
     )
     .replace("LOCKICON", "<svg width=26 height=26 viewBox=\"0 0 24 24\" fill=none stroke=currentColor stroke-width=1.7 stroke-linecap=round stroke-linejoin=round><rect x=5 y=11 width=14 height=10 rx=2.5></rect><path d=\"M8 11V8a4 4 0 0 1 8 0v3\"></path></svg>")
+    .replace("FILEICON", "<svg width=26 height=26 viewBox=\"0 0 24 24\" fill=none stroke=currentColor stroke-width=1.7 stroke-linecap=round stroke-linejoin=round><path d=\"M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z\"></path><path d=\"M14 3v5h5\"></path></svg>")
     .replace("GLOBEICON", "<svg width=26 height=26 viewBox=\"0 0 24 24\" fill=none stroke=currentColor stroke-width=1.7 stroke-linecap=round stroke-linejoin=round><circle cx=12 cy=12 r=9></circle><path d=\"M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18\"></path></svg>"))
 }
 
@@ -7438,16 +9358,52 @@ fn lerp_rect(a: RECT, b: RECT, t: f64) -> RECT {
 }
 
 /// The registrable part of a host ("www.bbc.co.uk" -> "bbc.co.uk"), for same-site checks.
+/// Labels of a host's public suffix ("com" 1, "co.uk" 2), counting shared hosting domains where
+/// every subdomain is someone else's site ("user.github.io" is its own site).
+fn suffix_labels(labels: &[&str]) -> usize {
+    const SHARED: &[&str] = &[
+        "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com",
+        "herokuapp.com", "azurewebsites.net", "blogspot.com", "wordpress.com", "tumblr.com", "glitch.me", "onrender.com",
+        "fly.dev", "appspot.com", "cloudfront.net", "s3.amazonaws.com", "ngrok.io", "ngrok-free.app", "surge.sh",
+        "neocities.org", "itch.io", "substack.com", "readthedocs.io", "replit.app", "translate.goog", "myshopify.com",
+    ];
+    let n = labels.len();
+    for k in [3usize, 2] {
+        if n > k && SHARED.contains(&labels[n - k..].join(".").as_str()) {
+            return k;
+        }
+    }
+    const SECOND: &[&str] = &["co", "com", "net", "org", "ac", "gov", "edu", "ne", "or", "go"];
+    if n >= 3 && SECOND.contains(&labels[n - 2]) && labels[n - 1].len() == 2 { 2 } else { 1 }
+}
+
 fn site_root(host: &str) -> &str {
     let labels: Vec<&str> = host.split('.').collect();
     let n = labels.len();
     if n < 2 || host.parse::<std::net::IpAddr>().is_ok() {
         return host;
     }
-    const SECOND: &[&str] = &["co", "com", "net", "org", "ac", "gov", "edu", "ne", "or", "go"];
-    let keep = if n >= 3 && SECOND.contains(&labels[n - 2]) && labels[n - 1].len() == 2 { 3 } else { 2 };
+    let keep = (suffix_labels(&labels) + 1).min(n);
     let skip: usize = labels[..n - keep].iter().map(|l| l.len() + 1).sum();
     &host[skip..]
+}
+
+/// Built-in parts of the engine (PDF viewer, clipboard helper): not user extensions.
+const EXT_COMPONENTS: &[&str] = &["mhjfbmdgcfjbbpaeojofohoefgiehjai", "dgiklkfkllikcanfonkcabmbdfmgleag"];
+
+/// Whether `w` is owned by `owner`, directly or further up (`owner` itself doesn't count).
+fn owned_by(w: HWND, owner: HWND) -> bool {
+    let mut o = w;
+    for _ in 0..8 {
+        if o.is_invalid() {
+            return false;
+        }
+        o = unsafe { GetWindow(o, GW_OWNER) }.unwrap_or_default();
+        if !o.is_invalid() && o == owner {
+            return true;
+        }
+    }
+    false
 }
 
 /// A failed download's reason, in words.
@@ -7493,9 +9449,8 @@ fn site_from_host(host: &str) -> String {
         return h.to_string();
     }
     let labels: Vec<&str> = h.split('.').collect();
-    const SECOND: &[&str] = &["co", "com", "net", "org", "ac", "gov", "edu", "ne", "or", "go"];
     let n = labels.len();
-    let idx = if n >= 3 && SECOND.contains(&labels[n - 2]) && labels[n - 1].len() == 2 { n - 3 } else { n - 2 };
+    let idx = n.saturating_sub(suffix_labels(&labels) + 1);
     let name = labels[idx];
     // Well-known names whose spelling the address does not show.
     const KNOWN: &[(&str, &str)] = &[
@@ -7548,13 +9503,21 @@ fn rgb_from_colorref(c: u32) -> u32 {
 fn hook_downloads(webview: &ICoreWebView2, win: u64, tab: u64) {
     unsafe {
         let mut tok = 0i64;
+        // Whether the page is private comes from its own profile: the tab may later move to
+        // another window, but never between private and normal ones.
+        let private = webview
+            .cast::<ICoreWebView2_13>()
+            .ok()
+            .and_then(|w| w.Profile().ok())
+            .map(|p| get_bool(|b| p.IsInPrivateModeEnabled(b)))
+            .unwrap_or(false);
         if let Ok(w4) = webview.cast::<ICoreWebView2_4>() {
             let _ = w4.add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
                         let _ = args.SetHandled(true);
                         if let Ok(op) = args.DownloadOperation() {
-                            dispatch(Ev::DownloadStarted(win, tab, op));
+                            dispatch(Ev::DownloadStarted(win, tab, op, private));
                         }
                     }
                     Ok(())
@@ -7650,23 +9613,44 @@ unsafe fn setup_chrome_webview(
         if is_toolbar {
             ctrl.add_AcceleratorKeyPressed(&accel_handler(win, true), &mut tok)?;
         } else {
+            // Boxes and menus: Esc closes them; the browser's shortcuts work as in the window
+            // (Ctrl+W, Ctrl+T, Ctrl+Tab, Ctrl+L, F5, F11, F3...).
             ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
-                    if let Some(args) = args {
-                        let mut vk = 0u32;
-                        args.VirtualKey(&mut vk)?;
-                        if vk == 0x1B {
-                            args.SetHandled(true)?;
-                            // Only a fresh press: the key's release (or auto-repeat) must not
-                            // also dismiss the box that the press revealed next.
-                            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
-                            args.KeyEventKind(&mut kind)?;
-                            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
-                            args.PhysicalKeyStatus(&mut status)?;
-                            let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
-                            if down && !status.WasKeyDown.as_bool() {
-                                dispatch(Ev::PopupMsg(win, r#"{"c":"hide"}"#.into()));
-                            }
+                    let Some(args) = args else { return Ok(()) };
+                    let mut vk = 0u32;
+                    args.VirtualKey(&mut vk)?;
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    args.KeyEventKind(&mut kind)?;
+                    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                    args.PhysicalKeyStatus(&mut status)?;
+                    let down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+                    // Only a fresh press: the key's release (or auto-repeat) must not also act on
+                    // the box that the press revealed next.
+                    let fresh = down && !status.WasKeyDown.as_bool();
+                    if vk == 0x1B {
+                        args.SetHandled(true)?;
+                        if fresh {
+                            dispatch(Ev::PopupMsg(win, r#"{"c":"hide"}"#.into()));
+                        }
+                        return Ok(());
+                    }
+                    if !down {
+                        return Ok(());
+                    }
+                    let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                    let cmd = if alt && !ctrl_down && vk == 0x73 {
+                        Some(Cmd::CloseWindow)
+                    } else {
+                        accel_cmd(win, vk, ctrl_down, shift, alt, true)
+                    };
+                    if let Some(cmd) = cmd {
+                        args.SetHandled(true)?;
+                        let repeatable = matches!(cmd, Cmd::NextTab | Cmd::PrevTab | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::FindNext | Cmd::FindPrev);
+                        if fresh || repeatable {
+                            dispatch(Ev::Command(win, cmd));
                         }
                     }
                     Ok(())
@@ -7686,7 +9670,7 @@ fn setup_tab_webview(
     win: u64,
     tab: &Tab,
     settings: &Settings,
-    _private: bool,
+    private: bool,
 ) -> windows::core::Result<()> {
     let tid = tab.id;
     wv::apply_identity(webview);
@@ -7728,12 +9712,17 @@ fn setup_tab_webview(
         let top = tab.top_url.clone();
         let blocked = tab.blocked.clone();
         let scripts = tab.scripts.clone();
+        let warning = tab.cert_page.clone();
         webview.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 if let Some(args) = args {
                     let uri = get_str(|p| args.Uri(p));
                     *top.borrow_mut() = strip_fragment(&uri);
                     blocked.set(0);
+                    // Off to another web address: a certificate warning on screen is left.
+                    if uri.starts_with("https://") || uri.starts_with("http://") || uri.starts_with("searchable:") {
+                        warning.borrow_mut().clear();
+                    }
                     // Swap in this page's anti-adblock scriptlets + hiding CSS before it starts.
                     if let Some(s) = sender {
                         for id in scripts.borrow_mut().drain(..) {
@@ -7762,12 +9751,14 @@ fn setup_tab_webview(
         // document, so history and Reload behave as usual).
         let _ = s.SetIsBuiltInErrorPageEnabled(false);
         let top4 = tab.top_url.clone();
+        let cert_page = tab.cert_page.clone();
         // Certificate error of this tab's current top-level load (0: none).
         let cert_err: Rc<Cell<i32>> = Rc::new(Cell::new(0));
         let cert_err2 = cert_err.clone();
         webview.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                 let ok = args.as_ref().map(|a| get_bool(|b| a.IsSuccess(b))).unwrap_or(false);
+                let mut error = false;
                 if !ok {
                     if let (Some(s), Some(a)) = (sender.as_ref(), args.as_ref()) {
                         let mut st = COREWEBVIEW2_WEB_ERROR_STATUS::default();
@@ -7790,18 +9781,30 @@ fn setup_tab_webview(
                             // Refused certificate: nothing was loaded, so the page is shown as a
                             // document of its own (the address bar keeps the site's address).
                             if let Some(html) = error_page_html(COREWEBVIEW2_WEB_ERROR_STATUS(cert), &attempted) {
+                                // Its "Continue" carries a one-time token only this page has: a
+                                // page put in its place by a website can't accept certificates.
+                                let token = {
+                                    use std::hash::{BuildHasher, Hasher};
+                                    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                                    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+                                    format!("{:016x}", h.finish())
+                                };
+                                *cert_page.borrow_mut() = format!("{token} {attempted}");
+                                let html = html.replace("{errorPage:m}", &format!("{{errorPage:m,token:\"{token}\"}}"));
                                 let _ = s.NavigateToString(&HSTRING::from(html));
+                                error = true;
                             }
                         } else if http == 0 && strip_fragment(&src) == strip_fragment(&attempted) {
                             // Only a load that left the engine's (empty) error document in place;
                             // a link that became a download also "fails" but keeps the old page.
                             if let Some(js) = error_page_script(st, &src) {
                                 let _ = s.ExecuteScript(&HSTRING::from(js), None);
+                                error = true;
                             }
                         }
                     }
                 }
-                dispatch(Ev::NavCompleted(win, tid, ok));
+                dispatch(Ev::NavCompleted(win, tid, ok, error));
                 Ok(())
             })),
             &mut tok,
@@ -7814,9 +9817,17 @@ fn setup_tab_webview(
                     if let Some(a) = args {
                         let uri = get_str(|p| a.RequestUri(p));
                         let host = host_of(&uri);
-                        let allowed = CERT_ALLOW.with(|c| c.borrow().contains(&host));
+                        // The certificate itself (a fingerprint of it): accepting one never
+                        // accepts another one for the same site.
+                        let pem = a.ServerCertificate().map(|c| get_str(|p| c.ToPemEncoding(p))).unwrap_or_default();
+                        let fp: [u8; 32] = {
+                            use sha2::Digest;
+                            sha2::Sha256::digest(pem.as_bytes()).into()
+                        };
+                        let allowed = CERT_ALLOW.with(|c| c.borrow().contains(&(private, host.clone(), fp)));
                         // Only the page's own address gets the error page (not its images etc.).
                         if !allowed && strip_fragment(&uri) == *top5.borrow() {
+                            CERT_SEEN.with(|c| c.borrow_mut().insert((private, host.clone()), fp));
                             let mut st = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                             let _ = a.ErrorStatus(&mut st);
                             let st = if st.0 == 0 { COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID } else { st };
@@ -7833,6 +9844,14 @@ fn setup_tab_webview(
                 &mut tok,
             );
         }
+        // A new document starts loading (not for #anchor or history.pushState changes).
+        webview.add_ContentLoading(
+            &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                dispatch(Ev::PageReplaced(tid));
+                Ok(())
+            })),
+            &mut tok,
+        )?;
         let top2 = tab.top_url.clone();
         webview.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |sender, _| {

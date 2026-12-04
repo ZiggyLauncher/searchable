@@ -133,7 +133,8 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('DOMContentLoaded', () => scan(document.documentElement));
   function show(el) {
     const text = el.dataset.tip;
-    if (!text || !el.isConnected) { hide(); return; }
+    // (None while something is being dragged.)
+    if (!text || !el.isConnected || (window.noTips && window.noTips())) { hide(); return; }
     const r = el.getBoundingClientRect();
     shown = true;
     if (window.TIP_HOST) {
