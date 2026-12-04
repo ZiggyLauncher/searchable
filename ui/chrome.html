@@ -336,7 +336,7 @@ $('#bmmore').innerHTML = '<span>»</span>';
 // ---------- Window controls & dragging ----------
 $('#b-close').onclick = () => send({ c: 'close' });
 $('#b-min').onclick = () => send({ c: 'min' });
-$('#b-max').onclick = () => send({ c: 'max' });
+$('#b-max').onclick = () => { send({ c: 'max' }); pageFocus(); };
 function dragZone(e) {
   if (e.button !== 0) return;
   if (e.target.closest('.tab, button, #addr')) return;
@@ -403,12 +403,16 @@ function renderAccount(a) {
   av.innerHTML = acctAvatar(a, 24);
   $('#acct').title = a ? (a.name || 'Account') + (a.email ? ' (' + a.email + ')' : ' (not signed in to Google)') : 'Accounts';
 }
-$('#back').onclick = () => send({ c: 'back' });
-$('#fwd').onclick = () => send({ c: 'fwd' });
-$('#reload').onclick = () => send({ c: S && S.nav.loading ? 'stop' : 'reload' });
+// As in Chrome, clicking the toolbar's buttons or the current tab leaves the keyboard with the
+// page (Space still scrolls it), unless an address is being typed.
+function pageFocus() { if (!editing) send({ c: 'focusContent' }); }
+$('#back').onclick = () => { send({ c: 'back' }); pageFocus(); };
+$('#fwd').onclick = () => { send({ c: 'fwd' }); pageFocus(); };
+$('#reload').onclick = () => { send({ c: S && S.nav.loading ? 'stop' : 'reload' }); pageFocus(); };
 function starClick() {
   const st = $('#star');
-  if (st.style.display === 'none') return;
+  // No star (a page that can't be bookmarked, e.g. History): Ctrl+D still gets an answer.
+  if (st.style.display === 'none') { const a = anchorBelow(addr, true); send({ c: 'bookmark', x: a.x - 8, y: a.y }); return; }
   const a = anchorBelow(st, true);
   st.classList.remove('pop'); void st.offsetWidth; st.classList.add('pop');
   openPopup('menu', null, { c: 'bookmark', x: a.x + 8, y: a.y });
@@ -882,9 +886,11 @@ function onTabDown(e, el, id) {
   // A drag shown here whose end never arrived is over (a press starts anew).
   if (drag) endShownDrag(false);
   fwd = null;
-  if (S && S.active !== id) send({ c: 'activate', id });
+  // (Opening another tab gives its page the keyboard; the current one is given it on release.)
+  const wasActive = !!S && S.active === id;
+  if (!wasActive) send({ c: 'activate', id });
   const r = el.getBoundingClientRect();
-  drag = { el, id, startX: e.clientX, startY: e.clientY, gx: e.clientX - r.left, gy: e.clientY - r.top, tx: 0, moved: false, pointer: e.pointerId, remote: false, touch: e.pointerType !== 'mouse' };
+  drag = { el, id, startX: e.clientX, startY: e.clientY, gx: e.clientX - r.left, gy: e.clientY - r.top, tx: 0, moved: false, pointer: e.pointerId, remote: false, touch: e.pointerType !== 'mouse', wasActive };
   try { el.setPointerCapture(e.pointerId); } catch (_) {}
 }
 // Runs `change` (which reorders tabs) and slides the tabs that moved from their old places.
@@ -1044,6 +1050,7 @@ document.addEventListener('pointerup', (e) => {
   const d = drag;
   if (!d || d.remote || e.pointerId !== d.pointer) return;
   endShownDrag(true);
+  if (d.wasActive) pageFocus();
 });
 // The browser took the pointer over (a touch pan, a native drag): the drag is called off.
 document.addEventListener('pointercancel', (e) => {
@@ -1170,7 +1177,8 @@ function apply(state) {
   if (rb.dataset.k !== rk) { rb.dataset.k = rk; rb.innerHTML = icon(rk, 17, 1.8); rb.title = nav.loading ? 'Stop' : 'Reload (Ctrl+R)'; }
   addr.classList.toggle('loading', !!nav.loading);
   const star = $('#star');
-  star.style.display = nav.web ? 'flex' : 'none';
+  // Web pages and files on this computer can be bookmarked.
+  star.style.display = nav.web || /^file:/i.test(nav.raw || '') ? 'flex' : 'none';
   star.classList.toggle('on', !!nav.bookmarked);
   const sk = nav.bookmarked ? 'starFill' : 'star';
   if (star.dataset.k !== sk) { star.dataset.k = sk; star.innerHTML = icon(sk, 15); }

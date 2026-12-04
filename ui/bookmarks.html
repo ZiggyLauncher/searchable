@@ -144,7 +144,28 @@ file.onchange = async () => {
   toast('Imported ' + batch.length + ' bookmarks');
 };
 document.getElementById('export').onclick = () => {
-  const lines = items.map((b) => '    <DT><A HREF="' + esc(b.url) + '" ADD_DATE="' + Math.floor(b.ts / 1000) + '">' + esc(b.title || b.url) + '</A>');
+  // Folders become nested lists (the bookmarks bar marked as such), as browsers export them.
+  const root = { folders: new Map(), links: [] };
+  for (const b of items) {
+    let node = root;
+    for (const name of folderOf(b).split(' / ')) {
+      if (!node.folders.has(name)) node.folders.set(name, { folders: new Map(), links: [] });
+      node = node.folders.get(name);
+    }
+    node.links.push(b);
+  }
+  const lines = [];
+  const walk = (node, depth) => {
+    const pad = '    '.repeat(depth);
+    for (const b of node.links) lines.push(pad + '<DT><A HREF="' + esc(b.url) + '" ADD_DATE="' + Math.floor(b.ts / 1000) + '">' + esc(b.title || b.url) + '</A>');
+    for (const [name, sub] of node.folders) {
+      lines.push(pad + '<DT><H3' + (depth === 1 && name === 'Bookmarks bar' ? ' PERSONAL_TOOLBAR_FOLDER="true"' : '') + '>' + esc(name) + '</H3>');
+      lines.push(pad + '<DL><p>');
+      walk(sub, depth + 1);
+      lines.push(pad + '</DL><p>');
+    }
+  };
+  walk(root, 1);
   const html = '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n' + lines.join('\n') + '\n</DL><p>\n';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
